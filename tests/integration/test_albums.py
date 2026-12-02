@@ -7,6 +7,7 @@ are about the database, not the file) and read back through the library.
 import asyncio
 from datetime import datetime, timezone
 import os
+import time
 import uuid
 
 import pytest
@@ -787,6 +788,7 @@ def itunes(monkeypatch):
     class Fake:
         body: dict = {"results": []}
         error: Exception | None = None
+        delay = 0.0
         calls = 0
 
     fake = Fake()
@@ -795,7 +797,8 @@ def itunes(monkeypatch):
         fake.calls += 1
         assert url == "https://itunes.apple.com/lookup"
         assert params["id"].isdigit()
-        assert timeout == 5
+        assert timeout == itunes_lookup.TIMEOUT_S
+        time.sleep(fake.delay)
         if fake.error:
             raise fake.error
         return fake.body
@@ -807,7 +810,7 @@ def itunes(monkeypatch):
 async def _store_album(client, cookies, songs, provider_id, tracks):
     """Songs on one iTunes album; tracks: (number, name). Returns the album id."""
     made = []
-    for n, name in tracks:
+    for n, name, *disc in tracks:
         s = await songs()
         await tag(
             client,
@@ -819,6 +822,7 @@ async def _store_album(client, cookies, songs, provider_id, tracks):
             trackName=name,
             trackNumber=n,
             trackCount=10,
+            discNumber=disc[0] if disc else 1,
         )
         made.append(s)
     return (await library(client, cookies))[made[0].uuid]["album_id"]
@@ -829,8 +833,9 @@ async def test_missing_tracks_match_by_disc_and_track_number(
 ):
     cookies = await login(test_client, listener)
     pid = _provider_id()
+    # Track 3 is on disc 2, so only disc 2's third track stands for it.
     album_id = await _store_album(
-        test_client, cookies, songs, pid, [(1, "One"), (3, "Three (Remix)")]
+        test_client, cookies, songs, pid, [(1, "One"), (3, "Three (Remix)", 2)]
     )
     itunes.body = {
         "results": [
@@ -838,6 +843,7 @@ async def test_missing_tracks_match_by_disc_and_track_number(
             _itunes_track(1, "One", pid),
             _itunes_track(2, "Two", pid),
             _itunes_track(3, "Three", pid),
+            _itunes_track(3, "Three", pid, disc=2),
             _itunes_track(4, "Four", pid),
         ]
     }
@@ -845,9 +851,10 @@ async def test_missing_tracks_match_by_disc_and_track_number(
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["error"] is False
-    assert [(t["trackNumber"], t["trackName"]) for t in body["missing"]] == [
-        (2, "Two"),
-        (4, "Four"),
+    assert [(t["discNumber"], t["trackNumber"]) for t in body["missing"]] == [
+        (1, 2),
+        (1, 3),
+        (1, 4),
     ]
     assert body["missing"][0]["releaseDate"] == "2001"
     assert len(body["songs"]) == 2
@@ -877,15 +884,16 @@ async def test_missing_tracks_match_by_name_when_a_number_is_zero(
 
 
 async def test_a_slow_itunes_gives_the_server_tracks_and_an_error_flag(
-    test_client, listener, songs, itunes
+    test_client, listener, songs, itunes, monkeypatch
 ):
-    import requests
+    from songbirdapi import itunes_lookup
 
+    monkeypatch.setattr(itunes_lookup, "TIMEOUT_S", 0.2)
     cookies = await login(test_client, listener)
     album_id = await _store_album(
         test_client, cookies, songs, _provider_id(), [(1, "One")]
     )
-    itunes.error = requests.Timeout("slow")
+    itunes.delay = 0.6
     resp = await test_client.get(album_missing_path(album_id), cookies=cookies)
     assert resp.status_code == 200
     body = resp.json()
@@ -907,6 +915,22 @@ async def test_the_lookup_is_cached_by_provider_id(
     for _ in range(2):
         resp = await test_client.get(album_missing_path(album_id), cookies=cookies)
         assert [t["trackName"] for t in resp.json()["missing"]] == ["Two"]
+    assert itunes.calls == 1
+
+
+async def test_a_failed_lookup_is_not_repeated_straight_away(
+    test_client, listener, songs, itunes
+):
+    import requests
+
+    cookies = await login(test_client, listener)
+    album_id = await _store_album(
+        test_client, cookies, songs, _provider_id(), [(1, "One")]
+    )
+    itunes.error = requests.ConnectionError("down")
+    for _ in range(2):
+        resp = await test_client.get(album_missing_path(album_id), cookies=cookies)
+        assert resp.json()["error"] is True
     assert itunes.calls == 1
 
 

@@ -219,7 +219,9 @@ def _expected(tag: str) -> dict[frozenset, tuple]:
 
 
 def _alembic(*args: str) -> None:
-    env = {**os.environ, "postgres_db": SCRATCH_DB}
+    # Settings read the environment ignoring case, so drop every spelling first.
+    env = {k: v for k, v in os.environ.items() if k.lower() != "postgres_db"}
+    env["postgres_db"] = SCRATCH_DB
     result = subprocess.run(
         ["uv", "run", "alembic", *args],
         cwd=ROOT,
@@ -279,6 +281,15 @@ async def test_upgrade_puts_existing_songs_on_albums(scratch_db):
             json.dumps(props),
             start + timedelta(minutes=i),
         )
+    # A song link made before links could point at anything else.
+    await conn.execute(
+        "INSERT INTO users (id, username, email, hashed_password, role)"
+        " VALUES ('u1', 'old', 'old@test.com', 'x', 'user')"
+    )
+    await conn.execute(
+        "INSERT INTO song_share_tokens (token, song_id, created_by, expires_at)"
+        " VALUES ('old-link', 'a1', 'u1', now() + interval '1 day')"
+    )
     await conn.close()
 
     _alembic("upgrade", "head")
@@ -292,8 +303,13 @@ async def test_upgrade_puts_existing_songs_on_albums(scratch_db):
         " FROM songs s LEFT JOIN albums a ON a.id = s.album_id"
     )
     album_count = await conn.fetchval("SELECT count(*) FROM albums")
+    links = await conn.fetch(
+        "SELECT song_id, album_id, playlist_id FROM song_share_tokens"
+        " WHERE token = 'old-link'"
+    )
     await conn.close()
 
+    assert [tuple(link) for link in links] == [("a1", None, None)]
     assert _grouping(rows) == _expected(tag)
     assert {r[0] for r in rows if r[1] is None} == {"f1"}
     assert album_count == len(_expected(tag))

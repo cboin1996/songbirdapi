@@ -17,6 +17,10 @@ from sqlalchemy import select
 from songbirdapi import crud
 from songbirdapi.models import Album, Role, Song, User
 from songbirdapi.routes import (
+    DOWNLOAD,
+    IMPORT,
+    import_job_path,
+    library_restore_path,
     ALBUMS,
     album_library_path,
     album_missing_path,
@@ -327,23 +331,6 @@ async def test_deleting_the_last_song_deletes_the_album(
         await test_client.delete(download_path(b.uuid), cookies=admin)
     ).status_code == 200
     assert not await album_exists(album_id)
-
-
-async def test_a_song_outside_every_library_keeps_its_album_alive(
-    test_client, admin_user, listener, songs
-):
-    """The editor's hidden "last save" copy is such a song."""
-    cookies = await login(test_client, listener)
-    a, b = await songs(), await songs()
-    name = f"Kept {uuid.uuid4().hex[:6]}"
-    await tag(test_client, cookies, a, collectionName=name)
-    await tag(test_client, cookies, b, collectionName=name)
-    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
-    await test_client.delete(library_song_path(b.uuid), cookies=cookies)
-
-    admin = await login(test_client, admin_user)
-    await test_client.delete(download_path(a.uuid), cookies=admin)
-    assert await album_exists(album_id)
 
 
 # --- search and the editor's pick -----------------------------------------------
@@ -1021,3 +1008,182 @@ async def test_the_rerun_script_assigns_songs_left_without_an_album(
         await database.dispose_engine()
     album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
     assert (await catalog(test_client, cookies, album_id))["album"]["name"] == name
+
+
+async def test_the_editors_hidden_last_save_keeps_its_album_alive(
+    test_client, admin_user, listener, songs, fake_editor
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    await tag(test_client, cookies, a, collectionName=f"Kept {uuid.uuid4().hex[:6]}")
+    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+    new_id = await edit_album(test_client, cookies, a, {"id": album_id})
+    assert a.uuid not in await library(test_client, cookies)
+    try:
+        admin = await login(test_client, admin_user)
+        resp = await test_client.delete(download_path(new_id), cookies=admin)
+        assert resp.status_code == 200, resp.text
+        assert (await saved(a.uuid)).album_id == album_id
+        assert await album_exists(album_id)
+    finally:
+        await cleanup(new_id)
+
+
+# --- every other write and delete path ----------------------------------------
+
+
+async def _edit_twice(client, cookies, song) -> tuple[str, str, str, str]:
+    """a on its own album, saved as b on a second, saved as c on a third:
+    (b, c, b's album, c's album)."""
+    tail = uuid.uuid4().hex[:8]
+    await tag(client, cookies, song, collectionName=f"First {tail}")
+    b = await edit_album(client, cookies, song, {"name": f"Second {tail}"})
+    b_album = (await saved(b)).album_id
+    c = await edit_album(client, cookies, await saved(b), {"name": f"Third {tail}"})
+    return b, c, b_album, (await saved(c)).album_id
+
+
+async def test_the_edit_cap_deletes_the_grandparent_and_its_album(
+    test_client, listener, songs, fake_editor
+):
+    cookies = await login(test_client, listener)
+    b, c, b_album, c_album = await _edit_twice(test_client, cookies, await songs())
+    d = await edit_album(test_client, cookies, await saved(c), {"id": c_album})
+    try:
+        assert await saved(b) is None
+        assert not await album_exists(b_album)
+    finally:
+        for song_id in (d, c):
+            await cleanup(song_id)
+
+
+async def test_publishing_an_edit_chain_deletes_the_emptied_album(
+    test_client, listener, songs, fake_editor
+):
+    cookies = await login(test_client, listener)
+    b, c, b_album, c_album = await _edit_twice(test_client, cookies, await songs())
+    try:
+        resp = await test_client.post(
+            LIBRARY_PUBLISH, json={"song_ids": [c]}, cookies=cookies
+        )
+        assert resp.json() == {"published": 1}, resp.text
+        assert await saved(b) is None
+        assert not await album_exists(b_album)
+        assert (await saved(c)).album_id == c_album
+    finally:
+        for song_id in (c, b):
+            await cleanup(song_id)
+
+
+async def test_restoring_deletes_the_orphaned_edit_and_its_album(
+    test_client, listener, songs, fake_editor
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    tail = uuid.uuid4().hex[:8]
+    await tag(test_client, cookies, a, collectionName=f"Before {tail}")
+    b = await edit_album(test_client, cookies, a, {"name": f"After {tail}"})
+    b_album = (await saved(b)).album_id
+    try:
+        resp = await test_client.post(
+            library_restore_path(b), json={"target": a.uuid}, cookies=cookies
+        )
+        assert resp.status_code == 204, resp.text
+        assert await saved(b) is None
+        assert not await album_exists(b_album)
+    finally:
+        await cleanup(b)
+
+
+def _fake_tags(monkeypatch, album: str) -> str:
+    """The file tag readers, faked to find these tags. Returns the track name."""
+    from songbirdcore import itunes as core
+
+    track = f"Track {uuid.uuid4().hex[:8]}"
+    props = {
+        "trackName": track,
+        "artistName": "Band",
+        "collectionName": album,
+        "collectionId": "",
+    }
+
+    class Model:
+        def model_dump(self):
+            return dict(props)
+
+    monkeypatch.setattr(core, "mp3_tag_reader", lambda path: (Model(), None))
+    return track
+
+
+async def test_an_import_lands_on_its_album(test_client, admin_user, monkeypatch):
+    name = f"Imported {uuid.uuid4().hex[:8]}"
+    _fake_tags(monkeypatch, name)
+    cookies = await login(test_client, admin_user)
+    resp = await test_client.post(
+        IMPORT,
+        files={"file": ("song.mp3", b"ID3audio", "audio/mpeg")},
+        cookies=cookies,
+    )
+    assert resp.status_code == 202, resp.text
+    job = (
+        await test_client.get(import_job_path(resp.json()["job_id"]), cookies=cookies)
+    ).json()
+    assert job["status"] == "done", job
+    try:
+        song = await saved(job["song_id"])
+        assert (await catalog(test_client, cookies, song.album_id))["album"][
+            "name"
+        ] == name
+    finally:
+        await cleanup(job["song_id"])
+
+
+async def test_a_download_lands_on_the_album_its_file_names(
+    test_client, listener, monkeypatch, tmp_path
+):
+    from songbirdapi.routers import downloads
+
+    name = f"Fetched {uuid.uuid4().hex[:8]}"
+    _fake_tags(monkeypatch, name)
+    path = tmp_path / "fetched.mp3"
+    path.write_bytes(b"ID3audio")
+    monkeypatch.setattr(downloads.youtube, "run_download", lambda **k: str(path))
+    cookies = await login(test_client, listener)
+    resp = await test_client.post(
+        DOWNLOAD,
+        json={"url": f"https://example.com/{uuid.uuid4().hex}"},
+        cookies=cookies,
+    )
+    assert resp.status_code == 200, resp.text
+    (song_id,) = resp.json()["song_ids"]
+    try:
+        song = await saved(song_id)
+        assert (await catalog(test_client, cookies, song.album_id))["album"][
+            "name"
+        ] == name
+    finally:
+        await cleanup(song_id)
+
+
+async def test_two_users_typing_the_same_album_share_it_but_see_their_own(
+    test_client, listener, other_listener, songs
+):
+    mine, theirs = await songs(), await songs()
+    async with _TestingSession() as db:
+        song = await crud.get_song(db, theirs.uuid)
+        song.owner_id = other_listener.id
+        await crud.remove_from_library(db, listener.id, theirs.uuid)
+        await crud.add_to_library(db, other_listener.id, theirs.uuid)
+        await db.commit()
+    name = f"Common {uuid.uuid4().hex[:8]}"
+    cookies = await login(test_client, listener)
+    await tag(test_client, cookies, mine, collectionName=name, artistName="Band")
+    album_id = (await library(test_client, cookies))[mine.uuid]["album_id"]
+    other = await login(test_client, other_listener)
+    await tag(test_client, other, theirs, collectionName=name, artistName="Band")
+    assert (await library(test_client, other))[theirs.uuid]["album_id"] == album_id
+    listed = (await catalog(test_client, other, album_id))["songs"]
+    assert [s["uuid"] for s in listed] == [theirs.uuid]
+    cookies = await login(test_client, listener)
+    listed = (await catalog(test_client, cookies, album_id))["songs"]
+    assert [s["uuid"] for s in listed] == [mine.uuid]

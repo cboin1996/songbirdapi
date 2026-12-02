@@ -123,42 +123,51 @@ def _backfill() -> None:
     """Set-based, inside the migration's one transaction. The first song (by
     created_at) of each album decides its stored name and artist, as the first
     tag write does live."""
-    keyed = f"""
+    # The keys are worked out once, into a table: they cost several regular
+    # expressions a song.
+    op.execute(f"""
+        CREATE TEMPORARY TABLE album_keys ON COMMIT DROP AS
         SELECT s.uuid, s.created_at, {_NAME} AS name, {_ARTIST} AS artist,
                {_PROVIDER_ID} AS provider_id, {_TRACK_COUNT} AS track_count
         FROM songs s
-    """
-    op.execute(f"""
+    """)
+    op.execute("""
         INSERT INTO albums (id, name, artist, track_count, provider, provider_id)
         SELECT DISTINCT ON (k.provider_id)
                gen_random_uuid()::text, k.name, k.artist, k.track_count,
                'itunes', k.provider_id
-        FROM ({keyed}) k
+        FROM album_keys k
         WHERE k.name <> '' AND k.provider_id IS NOT NULL
         ORDER BY k.provider_id, k.created_at, k.uuid
         ON CONFLICT DO NOTHING
     """)
-    op.execute(f"""
+    op.execute("""
         INSERT INTO albums (id, name, artist, track_count, provider, provider_id)
         SELECT DISTINCT ON (lower(k.name), lower(k.artist))
                gen_random_uuid()::text, k.name, k.artist, NULL, NULL, NULL
-        FROM ({keyed}) k
+        FROM album_keys k
         WHERE k.name <> '' AND k.provider_id IS NULL
         ORDER BY lower(k.name), lower(k.artist), k.created_at, k.uuid
         ON CONFLICT DO NOTHING
     """)
-    op.execute(f"""
+    # Two updates, each joined on equality: one join with an OR compares every
+    # song with every album.
+    op.execute("""
         UPDATE songs SET album_id = a.id
-        FROM ({keyed}) k
-        JOIN albums a ON (
-            (k.provider_id IS NOT NULL
-             AND a.provider = 'itunes' AND a.provider_id = k.provider_id)
-            OR (k.provider_id IS NULL AND a.provider IS NULL
-                AND lower(a.name) = lower(k.name)
-                AND lower(a.artist) = lower(k.artist))
-        )
+        FROM album_keys k
+        JOIN albums a ON a.provider = 'itunes' AND a.provider_id = k.provider_id
         WHERE songs.uuid = k.uuid AND k.name <> '' AND songs.album_id IS NULL
     """)
+    op.execute("""
+        UPDATE songs SET album_id = a.id
+        FROM album_keys k
+        JOIN albums a ON a.provider IS NULL
+            AND lower(a.name) = lower(k.name)
+            AND lower(a.artist) = lower(k.artist)
+        WHERE songs.uuid = k.uuid AND k.name <> '' AND k.provider_id IS NULL
+            AND songs.album_id IS NULL
+    """)
+    op.execute("DROP TABLE album_keys")
 
 
 def downgrade() -> None:

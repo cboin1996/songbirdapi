@@ -282,17 +282,41 @@ async def test_no_album_name_means_no_album(test_client, listener, songs):
     assert lib[a.uuid]["album"] is None
 
 
-async def test_concurrent_tags_of_a_new_album_make_one_album(
-    test_client, listener, songs
-):
-    cookies = await login(test_client, listener)
-    batch = [await songs() for _ in range(5)]
-    album_id = str(1_000_000 + int(uuid.uuid4().int % 1_000_000))
-    await asyncio.gather(
-        *(tag(test_client, cookies, s, collectionId=album_id) for s in batch)
-    )
-    lib = await library(test_client, cookies)
-    assert len({lib[s.uuid]["album_id"] for s in batch}) == 1
+async def test_concurrent_tags_of_a_new_album_make_one_album(test_client, monkeypatch):
+    """Five transactions that all find no album, then all insert it."""
+    from songbirdapi import albums
+
+    props = {
+        "collectionName": f"Race {uuid.uuid4().hex[:8]}",
+        "artistName": "Band",
+        "collectionId": str(1_000_000 + int(uuid.uuid4().int % 1_000_000)),
+    }
+    all_missed = asyncio.Barrier(5)
+    real_find = albums._find
+    waited: set = set()
+
+    async def find(*args):
+        found = await real_find(*args)
+        if asyncio.current_task() not in waited:
+            waited.add(asyncio.current_task())
+            assert found is None
+            await all_missed.wait()
+        return found
+
+    monkeypatch.setattr(albums, "_find", find)
+
+    async def one() -> str:
+        async with _TestingSession() as db:
+            album_id = await albums.find_or_create_album(db, props)
+            await db.commit()
+            return album_id
+
+    ids = await asyncio.wait_for(asyncio.gather(*(one() for _ in range(5))), 20)
+    try:
+        assert len(set(ids)) == 1
+    finally:
+        async with _TestingSession() as db:
+            await albums.prune_album(db, ids[0])
 
 
 # --- moves and clean-up -------------------------------------------------------

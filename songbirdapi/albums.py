@@ -10,11 +10,11 @@ import re
 import unicodedata
 import uuid
 
-from sqlalchemy import delete, exists, func, select
+from sqlalchemy import delete, exists, func, literal_column, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .models import Album, Song
+from .models import Album, Song, UserSong
 
 ITUNES = "itunes"
 
@@ -101,14 +101,91 @@ async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None
     raise RuntimeError(f"could not find or create album {name!r}")
 
 
-async def assign_album(db: AsyncSession, song: Song) -> str | None:
+async def assign_album(
+    db: AsyncSession, song: Song, pinned: str | None = None
+) -> str | None:
     """Point the song at the album its tags name. Returns the album it left.
 
-    Call before committing the song; call prune_album on the returned id after.
+    `pinned` is an album the editor picked: the song goes on exactly that
+    album while it exists (its tags were written from it, so they name it
+    too, except for an old album whose stored artist the tags can't
+    reproduce). Call before committing the song; call prune_album on the
+    returned id after.
     """
     previous = song.album_id
-    song.album_id = await find_or_create_album(db, song.properties or {})
+    chosen = None
+    if pinned:
+        chosen = (
+            await db.execute(
+                select(Album.id)
+                .where(Album.id == pinned)
+                .with_for_update(key_share=True)
+            )
+        ).scalar_one_or_none()
+    song.album_id = chosen or await find_or_create_album(db, song.properties or {})
     return previous if previous != song.album_id else None
+
+
+def tags_for_album(album: Album) -> dict:
+    """The three album tags, written as a set, that put a song on `album`."""
+    return {
+        "collectionName": album.name,
+        "collectionArtistName": album.artist,
+        "collectionId": album.provider_id or "",
+    }
+
+
+def tags_for_new_album(name: str, artist: str) -> dict:
+    return {
+        "collectionName": clean(name),
+        "collectionArtistName": clean(artist),
+        "collectionId": "",
+    }
+
+
+def _visible_to(user_id: str):
+    """An album is visible with a public song on it, or a song in the user's library."""
+    in_library = exists().where(
+        UserSong.song_id == Song.uuid, UserSong.user_id == user_id
+    )
+    return exists().where(
+        Song.album_id == Album.id, or_(Song.owner_id.is_(None), in_library)
+    )
+
+
+async def visible_album(db: AsyncSession, user_id: str, album_id: str) -> Album | None:
+    result = await db.execute(
+        select(Album).where(Album.id == album_id, _visible_to(user_id))
+    )
+    return result.scalar_one_or_none()
+
+
+def _like_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+# Matches the trigram index's expression exactly, so the planner can use it.
+_SEARCH_TEXT = Album.name.op("||")(literal_column("' '")).op("||")(Album.artist)
+
+
+async def search_visible(
+    db: AsyncSession, user_id: str, query: str, limit: int, offset: int
+) -> tuple[list[Album], bool]:
+    """Visible albums whose "name artist" contains the query, by name.
+
+    Returns one page and whether more follow.
+    """
+    stmt = select(Album).where(_visible_to(user_id))
+    q = clean(query)
+    if q:
+        stmt = stmt.where(_SEARCH_TEXT.ilike(f"%{_like_escape(q)}%", escape="\\"))
+    stmt = (
+        stmt.order_by(func.lower(Album.name), func.lower(Album.artist), Album.id)
+        .offset(offset)
+        .limit(limit + 1)
+    )
+    rows = list((await db.execute(stmt)).scalars().all())
+    return rows[:limit], len(rows) > limit
 
 
 async def prune_album(db: AsyncSession, album_id: str | None) -> None:

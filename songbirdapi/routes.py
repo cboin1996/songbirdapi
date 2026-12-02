@@ -146,6 +146,14 @@ def edit_job_path(job_id: str) -> str:
     return f"{V1}/edit/jobs/{job_id}"
 
 
+# Albums
+ALBUMS = f"{V1}/albums"
+
+
+def album_path(album_id: str) -> str:
+    return f"{ALBUMS}/{album_id}"
+
+
 # Share
 def share_song_path(song_id: str) -> str:
     return f"{V1}/share/songs/{song_id}"

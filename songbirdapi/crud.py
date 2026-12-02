@@ -85,7 +85,11 @@ async def release_tag_claim(db: AsyncSession, uuid: str) -> None:
 
 
 async def update_song_properties(
-    db: AsyncSession, uuid: str, properties: dict, mark_tagged: bool = False
+    db: AsyncSession,
+    uuid: str,
+    properties: dict,
+    mark_tagged: bool = False,
+    album_id: str | None = None,
 ) -> Optional[Song]:
     song = await get_song(db, uuid)
     if not song:
@@ -95,7 +99,7 @@ async def update_song_properties(
     # one stays: it is the moment a shared song stopped being open to everyone.
     if mark_tagged and song.tagged_at is None:
         song.tagged_at = datetime.now(timezone.utc)
-    left = await albums.assign_album(db, song)
+    left = await albums.assign_album(db, song, pinned=album_id)
     await db.commit()
     await albums.prune_album(db, left)
     await db.refresh(song)

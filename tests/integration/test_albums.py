@@ -15,10 +15,13 @@ from sqlalchemy import select
 from songbirdapi import crud
 from songbirdapi.models import Album, Role, Song, User
 from songbirdapi.routes import (
+    ALBUMS,
     AUTH_LOGIN,
     PROPERTIES,
     SONGS_LIBRARY,
     download_path,
+    edit_job_path,
+    edit_song_path,
     library_song_path,
 )
 from songbirdapi.security import hash_password
@@ -332,3 +335,227 @@ async def test_a_song_outside_every_library_keeps_its_album_alive(
     admin = await login(test_client, admin_user)
     await test_client.delete(download_path(a.uuid), cookies=admin)
     assert await album_exists(album_id)
+
+
+# --- search and the editor's pick -----------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def other_listener(test_client):
+    async with _TestingSession() as db:
+        user = User(
+            id=str(uuid.uuid4()),
+            username=f"albums2_{uuid.uuid4().hex[:6]}",
+            email=f"albums2_{uuid.uuid4().hex[:6]}@test.com",
+            hashed_password=await hash_password("testpass123"),
+            role=Role.user,
+        )
+        await crud.create_user(db, user)
+    yield user
+    async with _TestingSession() as db:
+        await crud.delete_user(db, user.id)
+
+
+@pytest.fixture
+def fake_editor(monkeypatch):
+    """The edit job's audio and tag steps, faked: these tests are about albums."""
+    from songbirdapi.routers import edit
+
+    async def copy(src, dest, params):
+        open(dest, "wb").close()
+
+    monkeypatch.setattr(edit, "apply_edits", copy)
+    monkeypatch.setattr(edit, "_retag_file", lambda *a, **k: None)
+
+
+_NO_AUDIO_EDIT = {
+    "trim_start": 0,
+    "trim_end": None,
+    "volume": 1.0,
+    "fades": [],
+    "speed": 1.0,
+    "normalize": False,
+    "cuts": [],
+}
+
+
+async def search(client, cookies, q, limit=10, offset=0) -> dict:
+    resp = await client.get(
+        ALBUMS,
+        params={"q": q, "limit": limit, "offset": offset},
+        cookies=cookies,
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def edit_album(client, cookies, song, album: dict) -> str:
+    """Save an edit that picks `album`; returns the saved song's id."""
+    resp = await client.post(
+        edit_song_path(song.uuid),
+        json={"params": {**_NO_AUDIO_EDIT, "album": album}},
+        cookies=cookies,
+    )
+    assert resp.status_code == 202, resp.text
+    job = await client.get(edit_job_path(resp.json()["job_id"]), cookies=cookies)
+    body = job.json()
+    assert body["status"] == "done", body
+    return body["result_song_id"]
+
+
+async def saved(song_id: str) -> Song:
+    async with _TestingSession() as db:
+        return await crud.get_song(db, song_id)
+
+
+async def cleanup(song_id: str) -> None:
+    async with _TestingSession() as db:
+        song = await crud.get_song(db, song_id)
+        if song:
+            await crud.delete_song(db, song_id)
+    if song and os.path.exists(song.file_path):
+        os.remove(song.file_path)
+
+
+async def test_search_finds_albums_in_my_library_by_name_or_artist(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    word = uuid.uuid4().hex[:8]
+    await tag(
+        test_client, cookies, a, collectionName=f"Night {word}", artistName="Lumen"
+    )
+    by_name = await search(test_client, cookies, f"night {word}")
+    assert [r["name"] for r in by_name["items"]] == [f"Night {word}"]
+    assert by_name["items"][0]["artist"] == "Lumen"
+    by_artist = await search(test_client, cookies, "lumen")
+    assert f"Night {word}" in [r["name"] for r in by_artist["items"]]
+
+
+async def test_search_pages_with_a_limit(test_client, listener, songs):
+    cookies = await login(test_client, listener)
+    word = uuid.uuid4().hex[:8]
+    for n in ("A", "B", "C"):
+        s = await songs()
+        await tag(test_client, cookies, s, collectionName=f"{n} {word}")
+    first = await search(test_client, cookies, word, limit=2)
+    assert [r["name"] for r in first["items"]] == [f"A {word}", f"B {word}"]
+    assert first["has_more"] is True
+    rest = await search(test_client, cookies, word, limit=2, offset=2)
+    assert [r["name"] for r in rest["items"]] == [f"C {word}"]
+    assert rest["has_more"] is False
+
+
+async def test_a_private_album_is_not_in_another_users_search(
+    test_client, listener, other_listener, songs, fake_editor
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    name = f"Secret {uuid.uuid4().hex[:8]}"
+    await tag(test_client, cookies, a, collectionName=name)
+    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+
+    other = await login(test_client, other_listener)
+    assert (await search(test_client, other, name))["items"] == []
+    b = await songs()  # any song the other user may edit
+    resp = await test_client.post(
+        edit_song_path(b.uuid),
+        json={"params": {**_NO_AUDIO_EDIT, "album": {"id": album_id}}},
+        cookies=other,
+    )
+    assert resp.status_code == 404
+
+
+async def test_a_public_song_makes_its_album_visible_to_everyone(
+    test_client, listener, other_listener, songs
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    name = f"Shared {uuid.uuid4().hex[:8]}"
+    await tag(test_client, cookies, a, collectionName=name)
+    other = await login(test_client, other_listener)
+    assert (await search(test_client, other, name))["items"] == []
+    async with _TestingSession() as db:
+        await crud.publish_song(db, a.uuid)
+    assert [r["name"] for r in (await search(test_client, other, name))["items"]] == [
+        name
+    ]
+
+
+async def test_picking_an_album_with_another_artist_lands_on_exactly_it(
+    test_client, listener, songs, fake_editor
+):
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    name = f"Mixtape {uuid.uuid4().hex[:8]}"
+    await tag(test_client, cookies, a, collectionName=name, artistName="Drake")
+    await tag(
+        test_client,
+        cookies,
+        b,
+        collectionName="Elsewhere",
+        collectionId="55501",
+        artistName="Kanye West",
+    )
+    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+
+    new_id = await edit_album(test_client, cookies, b, {"id": album_id})
+    try:
+        lib = await library(test_client, cookies)
+        assert lib[new_id]["album_id"] == album_id
+        props = (await saved(new_id)).properties
+        assert props["collectionName"] == name
+        assert props["collectionArtistName"] == "Drake"
+        assert props["collectionId"] == ""
+        assert props["artistName"] == "Kanye West"
+
+        # The tags it wrote put the song back on the same album when re-read.
+        await tag(test_client, cookies, await saved(new_id), **props)
+        assert (await library(test_client, cookies))[new_id]["album_id"] == album_id
+    finally:
+        await cleanup(new_id)
+
+
+async def test_creating_a_new_album_moves_the_song_off_its_itunes_album(
+    test_client, listener, songs, fake_editor
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    itunes_id = str(2_000_000 + int(uuid.uuid4().int % 1_000_000))
+    await tag(
+        test_client,
+        cookies,
+        a,
+        collectionName="Store Album",
+        collectionId=itunes_id,
+        artistName="Band",
+    )
+    old_album = (await library(test_client, cookies))[a.uuid]["album_id"]
+    name = f"My Cut {uuid.uuid4().hex[:8]}"
+
+    new_id = await edit_album(
+        test_client, cookies, a, {"name": f"  {name} ", "artist": "Band"}
+    )
+    try:
+        row = (await library(test_client, cookies))[new_id]
+        assert row["album_id"] not in (None, old_album)
+        assert row["album"]["name"] == name
+        assert row["album"]["artist"] == "Band"
+        props = (await saved(new_id)).properties
+        assert props["collectionName"] == name
+        assert props["collectionArtistName"] == "Band"
+        assert props["collectionId"] == ""
+    finally:
+        await cleanup(new_id)
+
+
+async def test_an_album_pick_needs_an_id_or_a_name(test_client, listener, songs):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    resp = await test_client.post(
+        edit_song_path(a.uuid),
+        json={"params": {**_NO_AUDIO_EDIT, "album": {"name": "  "}}},
+        cookies=cookies,
+    )
+    assert resp.status_code == 422

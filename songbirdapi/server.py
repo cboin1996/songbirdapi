@@ -28,6 +28,7 @@ from .routers import (
     songs,
 )
 from .routers import version as version_router
+from .routers import albums as albums_router
 from .version import version
 
 uvicorn_logger = logging.getLogger("uvicorn.error")
@@ -93,6 +94,7 @@ app.include_router(player.router, prefix=_V1)
 app.include_router(properties.router, prefix=_V1)
 app.include_router(downloads.router, prefix=_V1)
 app.include_router(songs.router, prefix=_V1)
+app.include_router(albums_router.router, prefix=_V1)
 app.include_router(share.router, prefix=_V1)
 app.include_router(edit.router, prefix=_V1)
 app.include_router(imports.router, prefix=_V1)

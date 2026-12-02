@@ -94,6 +94,10 @@ docker exec songbirdapi-postgres psql -U songbirdapi -d postgres \
 | unit/test_security.py   | password hashing, JWT access/refresh encode+decode             | pure functions                                   |
 | unit/test_sessions.py   | `decide_refresh` rules at literal times                        | pure functions                                   |
 | unit/test_editor.py     | audio editor cut/fade math (offset translation, filter graphs) | pure functions                                   |
+| integration/test_albums.py    | album assignment on every write path, clean-up, search, catalog, missing tracks | iTunes and the audio editor are faked |
+| integration/test_album_backfill.py | the albums migration, and its parity with live assignment | runs Alembic on a scratch database |
+| integration/test_collection_share.py | album/playlist links, zip (names, limits, slot release), save to library | |
+| unit/test_filenames.py        | download file names and headers                                | pure functions                                   |
 | integration/test_admin.py     | /v1/admin/{stats,errors,users,edit-jobs} RBAC + CRUD     |                                                  |
 | integration/test_auth.py      | login/logout/refresh, /me, register, change-password     |                                                  |
 | integration/test_sessions.py  | refresh rotation, hold/replay/branch/reuse, revocation, cap, prune, Secure cookies | app clock shifted forward; forced-interleave lock test |

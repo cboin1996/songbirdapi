@@ -138,6 +138,7 @@ The web client uploads up to 100 MB per file (configured via `next.config.ts` �
 |---|---|---|---|
 | `GET` | `/state` | cookie | Restore queue, queue index, shuffle/repeat, current uuid, manual-next, queue_sources |
 | `PUT` | `/state` | cookie | Persist the same (includes queue_sources array with label, href, id) |
+| `POST` | `/queue/bulk` | cookie | Queue many songs at once, `position` `next` or `last`, in one locked write; a song already queued moves |
 
 Web client persists every queue mutation including queue sources (context of where the queue originated); on page load `PlayerProvider` restores from this endpoint. `queue_sources` is now server-of-truth (replaced localStorage-only pattern).
 
@@ -145,9 +146,28 @@ Web client persists every queue mutation including queue sources (context of whe
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `POST` | `/songs/{song_id}` | cookie | Issue a 24 h share token for the caller |
+| `POST` | `/songs/{song_id}` | cookie | Issue a 7-day share token for the caller |
 | `GET` | `/{token}/info` | public | Show track metadata (no audio) |
 | `GET` | `/{token}/download` | public | Stream audio with `Range` support, no login |
+| `POST` | `/albums/{album_id}` | cookie | Anyone who can see the album: a 1-day link to its public songs |
+| `POST` | `/playlists/{playlist_id}` | cookie | Owner only: a 1-day link to the playlist's public songs |
+| `GET` | `/{token}/songs/{song_id}/download` | public | One song of a collection link |
+| `GET` | `/{token}/songs/{song_id}/artwork/{size}[/{version}]` | public | Its artwork |
+| `GET` | `/{token}/zip/check` | public | 204 if a zip would start now; 413 over 2 GB; 429 busy |
+| `GET` | `/{token}/zip` | public | The whole collection as a stored zip, streamed. At most 3 at once per process; a reader that takes no chunk for 60 s is cut off. A browser refused with 413/429 gets a page that returns to `/share/{token}?zip=…` |
+| `POST` | `/{token}/library` | cookie | Add the collection's songs to your library; `{added}` |
+| `POST` | `/{token}/playlist` | cookie | Playlist links only: save a copy as your own playlist; `{id, name}` |
+
+Song links last 7 days; links that expired over a day ago are deleted when the next link is made (410 before that, 404 after).
+
+## albums — `/v1/albums` (`routers/albums.py`)
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| `GET` | `?q=&limit=&offset=` | cookie | Albums you can see (a public song, or one in your library), by name |
+| `GET` | `/{album_id}` | cookie | The catalog list: your songs on it, then public ones you don't have |
+| `GET` | `/{album_id}/missing` | cookie | iTunes tracks no song stands for. Lookups: 5 s limit, cached 1 h (a failure 60 s), 4 at once |
+| `POST` | `/{album_id}/library` | cookie | Add the catalog songs you don't have; `{added}` |
 
 ## version (`routers/version.py`)
 
@@ -160,5 +180,9 @@ Web client persists every queue mutation including queue sources (context of whe
 For request bodies, response models, status codes, validation rules, and field types, **always check `/docs`**. Pydantic models in each router (`LoginBody`, `DownloadBody`, `EditJobResponse`, etc.) are exported into the OpenAPI document at runtime.
 
 ## Migrations in this release
+
+Three Alembic revisions for albums and collection sharing, in order: `e6dca15b60a0` (albums, and `songs.album_id` filled from the tags), `3155a2a9473d` (album search index), `383f81162757` (share links to albums and playlists). See `DEPLOYMENT.md`.
+
+### Earlier
 
 Two Alembic revisions, applied by `alembic upgrade head` before the API starts: `c4e5f6a7b8c9` adds `songs.artwork_updated_at` (epoch ms of the last art write; null means the original art, served as version 0) and `d5f6a7b8c9d0` adds `songs.tagged_at` (songs that already carry properties are set to their `created_at`, so they count as tagged). `artwork_updated_at` is also returned on drafts (`DraftSummaryResponse`) and downloads (`DownloadResponse`).

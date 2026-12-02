@@ -135,7 +135,39 @@ async def assign_album(
             )
         ).scalar_one_or_none()
     song.album_id = chosen or await find_or_create_album(db, song.properties or {})
+    if song.owner_id is None and song.album_id and not chosen:
+        await name_from_public(db, song.album_id, [song])
     return previous if previous != song.album_id else None
+
+
+async def name_from_public(db: AsyncSession, album_id: str, joined: list[Song]) -> None:
+    """When `joined` are the only public songs on a provider album, the album
+    takes the oldest one's name and artist. A provider album is keyed by its ID
+    alone, so until then whoever tagged first (maybe privately) named it.
+    The caller commits."""
+    if not joined:
+        return
+    others = (
+        select(Song.uuid)
+        .where(
+            Song.album_id == album_id,
+            Song.owner_id.is_(None),
+            Song.uuid.not_in([s.uuid for s in joined]),
+        )
+        .exists()
+    )
+    album = (
+        await db.execute(
+            select(Album).where(Album.id == album_id, Album.provider == ITUNES, ~others)
+        )
+    ).scalar_one_or_none()
+    if album is None:
+        return
+    first = min(joined, key=lambda s: (s.created_at is None, s.created_at, s.uuid))
+    properties = first.properties or {}
+    name = clean(properties.get("collectionName"))
+    if name:
+        album.name, album.artist = name, album_artist_of(properties)
 
 
 def tags_for_album(album: Album) -> dict:
@@ -296,9 +328,12 @@ async def catalog_lists(
             .all()
         )
 
+    by_album: dict[str, list[tuple[Song, bool]]] = {}
+    for s, had in rows:
+        by_album.setdefault(s.album_id, []).append((s, had))
     lists: dict[str, list[tuple[Song, bool]]] = {}
     for album_id in album_ids:
-        on_album = [(s, had) for s, had in rows if s.album_id == album_id]
+        on_album = by_album.get(album_id, [])
         library = sorted((s for s, had in on_album if had), key=_track_key)
         public = [s for s, had in on_album if not had and _root(s) not in had_roots]
         lists[album_id] = [(s, True) for s in library] + [
@@ -323,18 +358,30 @@ async def public_songs(db: AsyncSession, album_id: str) -> list[Song]:
     return _collapse(list(rows.scalars().all()))
 
 
+async def add_songs_to_library(
+    db: AsyncSession, user_id: str, song_ids: list[str]
+) -> int:
+    """Adds the songs the user doesn't have yet; returns how many were new.
+    The caller commits."""
+    if not song_ids:
+        return 0
+    result = await db.execute(
+        insert(UserSong)
+        .values([{"user_id": user_id, "song_id": sid} for sid in song_ids])
+        .on_conflict_do_nothing()
+        .returning(UserSong.song_id)
+    )
+    return len(result.all())
+
+
 async def add_to_library(db: AsyncSession, user_id: str, album_id: str) -> int:
     """Adds the album's catalog songs the caller doesn't have. Returns how many."""
     listed = (await catalog_lists(db, user_id, [album_id]))[album_id]
-    new = [s.uuid for s, had in listed if not had]
-    if new:
-        await db.execute(
-            insert(UserSong)
-            .values([{"user_id": user_id, "song_id": song_id} for song_id in new])
-            .on_conflict_do_nothing()
-        )
+    added = await add_songs_to_library(
+        db, user_id, [s.uuid for s, had in listed if not had]
+    )
     await db.commit()
-    return len(new)
+    return added
 
 
 def _number_and_name(p: dict) -> tuple[int, int, str]:

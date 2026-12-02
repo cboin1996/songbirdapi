@@ -468,7 +468,7 @@ async def test_the_zip_names_entries_safely_with_real_extensions(
     assert entries["02 - Same - Band.m4a"].startswith(b"audio-")
 
 
-async def test_entry_names_are_capped_and_never_collide():
+async def test_entry_names_are_capped_and_stay_apart_by_number():
     from songbirdapi.share_zip import entry_names
 
     long = {"trackName": "B" * 300, "artistName": "Band"}

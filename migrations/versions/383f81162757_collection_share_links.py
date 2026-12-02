@@ -55,10 +55,14 @@ def upgrade() -> None:
         "song_share_tokens",
         "num_nonnulls(song_id, album_id, playlist_id) = 1",
     )
+    op.create_index(
+        "idx_song_share_tokens_expires_at", "song_share_tokens", ["expires_at"]
+    )
 
 
 def downgrade() -> None:
     """Downgrade schema. Album and playlist links are deleted."""
+    op.drop_index("idx_song_share_tokens_expires_at", "song_share_tokens")
     op.drop_constraint("ck_share_one_target", "song_share_tokens", type_="check")
     op.execute("DELETE FROM song_share_tokens WHERE song_id IS NULL")
     op.drop_constraint(

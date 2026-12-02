@@ -83,3 +83,36 @@ async def test_download_shared_no_file(
     resp = await test_client.get(share_download_path(token))
     # file doesn't exist on disk — expect 404
     assert resp.status_code == 404
+
+
+async def test_making_a_link_drops_long_expired_ones(
+    test_client: AsyncClient, regular_user, sample_song
+):
+    from datetime import datetime, timedelta, timezone
+
+    from songbirdapi import crud
+    from songbirdapi.models import SongShareToken
+    from sqlalchemy import update
+
+    from .conftest import _TestingSession
+
+    cookies = await login(test_client, regular_user)
+    old, recent = [
+        (
+            await test_client.post(share_song_path(sample_song.uuid), cookies=cookies)
+        ).json()["token"]
+        for _ in range(2)
+    ]
+    now = datetime.now(timezone.utc)
+    async with _TestingSession() as db:
+        for token, age in ((old, timedelta(days=2)), (recent, timedelta(hours=1))):
+            await db.execute(
+                update(SongShareToken)
+                .where(SongShareToken.token == token)
+                .values(expires_at=now - age)
+            )
+        await db.commit()
+    await test_client.post(share_song_path(sample_song.uuid), cookies=cookies)
+    async with _TestingSession() as db:
+        assert await crud.get_share_token(db, old) is None
+        assert await crud.get_share_token(db, recent) is not None

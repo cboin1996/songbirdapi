@@ -267,6 +267,7 @@ class SongShareToken(Base):
     )
 
     __table_args__ = (
+        Index("idx_song_share_tokens_expires_at", "expires_at"),
         CheckConstraint(
             "num_nonnulls(song_id, album_id, playlist_id) = 1",
             name="ck_share_one_target",

@@ -1,5 +1,7 @@
 import time
 import uuid as _uuid
+from bisect import bisect_left
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -145,6 +147,8 @@ async def publish_song(
         # shared song is not open to a non-admin retag afterwards.
         if song.tagged_at is None:
             song.tagged_at = datetime.now(timezone.utc)
+        if song.album_id:
+            await albums.name_from_public(db, song.album_id, [song])
         await db.commit()
 
 
@@ -968,7 +972,16 @@ async def create_share_token(
     album_id: str | None = None,
     playlist_id: str | None = None,
 ) -> SongShareToken:
-    """A link to exactly one of a song, an album or a playlist."""
+    """A link to exactly one of a song, an album or a playlist.
+
+    Making one also drops links that expired over a day ago (until then they
+    answer 410, after it 404), so the table doesn't grow for ever.
+    """
+    await db.execute(
+        delete(SongShareToken).where(
+            SongShareToken.expires_at < datetime.now(timezone.utc) - timedelta(days=1)
+        )
+    )
     token = str(_uuid.uuid4())
     expires_at = datetime.now(timezone.utc) + timedelta(days=ttl_days)
     entry = SongShareToken(
@@ -1085,24 +1098,33 @@ class QueueFull(Exception):
     pass
 
 
-def _remove_from_queue(state: UserPlayerState, index: int) -> None:
-    """Take queue[index] out, keeping the current song, shuffle order and manual list right."""
-    queue = list(state.queue)
-    song_id = queue.pop(index)
-    state.queue = queue
+def _remove_from_queue(state: UserPlayerState, indices: set[int]) -> None:
+    """Take queue[i] out for each i, keeping the current song, shuffle order and
+    manual list right. One pass, however many are moved."""
+    if not indices:
+        return
+    removed_ids = [state.queue[i] for i in indices]
+    state.queue = [s for i, s in enumerate(state.queue) if i not in indices]
     if state.shuffle and state.shuffle_order is not None:
-        order = list(state.shuffle_order)
-        removed_pos = order.index(index) if index in order else None
-        order = [i - 1 if i > index else i for i in order if i != index]
-        state.shuffle_order = order
-        if removed_pos is not None and removed_pos < (state.shuffle_position or 0):
-            state.shuffle_position = max(0, (state.shuffle_position or 0) - 1)
-    if index < state.queue_index:
-        state.queue_index -= 1
+        gone = sorted(indices)
+        position = state.shuffle_position or 0
+        before = sum(i in indices for i in state.shuffle_order[:position])
+        state.shuffle_order = [
+            i - bisect_left(gone, i) for i in state.shuffle_order if i not in indices
+        ]
+        if before:
+            state.shuffle_position = max(0, position - before)
+    state.queue_index -= sum(i < state.queue_index for i in indices)
     manual = list(state.manual_next or [])
-    if song_id in manual:
-        manual.remove(song_id)
-        state.manual_next = manual
+    drop = Counter(removed_ids)
+    kept = []
+    for song_id in manual:
+        if drop[song_id] > 0:
+            drop[song_id] -= 1
+        else:
+            kept.append(song_id)
+    if len(kept) != len(manual):
+        state.manual_next = kept
 
 
 async def queue_bulk_insert(
@@ -1138,10 +1160,11 @@ async def queue_bulk_insert(
         queue[state.queue_index] if 0 <= (state.queue_index or 0) < len(queue) else None
     )
     ids = [i for i in dict.fromkeys(song_ids) if i != current]
-    for song_id in ids:
-        if song_id in state.queue:
-            _remove_from_queue(state, state.queue.index(song_id))
-    queue = list(state.queue)
+    first_at: dict[str, int] = {}
+    for i, song_id in enumerate(queue):
+        first_at.setdefault(song_id, i)
+    _remove_from_queue(state, {first_at[i] for i in ids if i in first_at})
+    queue = list(state.queue or [])
     if len(queue) + len(ids) > QUEUE_MAX:
         await db.rollback()
         raise QueueFull()

@@ -4,6 +4,7 @@ import mimetypes
 import os
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import AsyncGenerator, Literal
 from urllib.parse import quote
@@ -19,13 +20,13 @@ from fastapi.responses import (
 )
 from starlette.concurrency import iterate_in_threadpool
 from pydantic import BaseModel
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import albums, crud, share_zip
 from ..database import session_scope
 from ..dependencies import get_current_user, get_db
 from ..filenames import content_disposition, song_filename
+from .schemas import AddedResponse
 from ..models import Song, SongShareToken, User, UserSong
 
 router = APIRouter(prefix="/share", tags=["share"])
@@ -73,6 +74,17 @@ async def create_share_link(
     )
 
 
+async def _collection_link(
+    db: AsyncSession, user_id: str, **target: str
+) -> "ShareTokenResponse":
+    entry = await crud.create_share_token(
+        db, None, user_id, ttl_days=crud.COLLECTION_SHARE_DAYS, **target
+    )
+    return ShareTokenResponse(
+        token=entry.token, expires_at=entry.expires_at.isoformat()
+    )
+
+
 @router.post("/albums/{album_id}", response_model=ShareTokenResponse)
 async def create_album_share_link(
     album_id: str,
@@ -83,16 +95,7 @@ async def create_album_share_link(
     album = await albums.visible_album(db, current_user.id, album_id)
     if album is None:
         raise HTTPException(status_code=404, detail="Album not found")
-    entry = await crud.create_share_token(
-        db,
-        None,
-        current_user.id,
-        ttl_days=crud.COLLECTION_SHARE_DAYS,
-        album_id=album.id,
-    )
-    return ShareTokenResponse(
-        token=entry.token, expires_at=entry.expires_at.isoformat()
-    )
+    return await _collection_link(db, current_user.id, album_id=album.id)
 
 
 @router.post("/playlists/{playlist_id}", response_model=ShareTokenResponse)
@@ -105,16 +108,7 @@ async def create_playlist_share_link(
     playlist = await crud.get_playlist(db, playlist_id)
     if playlist is None or playlist.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Playlist not found")
-    entry = await crud.create_share_token(
-        db,
-        None,
-        current_user.id,
-        ttl_days=crud.COLLECTION_SHARE_DAYS,
-        playlist_id=playlist.id,
-    )
-    return ShareTokenResponse(
-        token=entry.token, expires_at=entry.expires_at.isoformat()
-    )
+    return await _collection_link(db, current_user.id, playlist_id=playlist.id)
 
 
 def _validate_token(entry, token: str):
@@ -130,8 +124,15 @@ async def _valid_entry(db: AsyncSession, token: str) -> SongShareToken:
     return entry
 
 
-async def _collection(db: AsyncSession, entry: SongShareToken):
-    """(name, artist, public songs now) of a collection link; 410 when none are left."""
+@dataclass
+class _Collection:
+    name: str
+    artist: str | None
+    songs: list[Song]
+
+
+async def _collection(db: AsyncSession, entry: SongShareToken) -> _Collection:
+    """What a collection link holds now (public songs only); 410 when none are left."""
     if entry.album_id:
         album = await albums.get_album(db, entry.album_id)
         name, artist = (album.name, album.artist) if album else ("", "")
@@ -150,7 +151,7 @@ async def _collection(db: AsyncSession, entry: SongShareToken):
         )
     if not songs:
         raise HTTPException(status_code=410, detail="Nothing left to share")
-    return name, artist, songs
+    return _Collection(name, artist, songs)
 
 
 async def _song_link_song(db: AsyncSession, token: str) -> Song:
@@ -196,20 +197,20 @@ async def _collection_song(
 async def get_share_info(token: str, db: AsyncSession = Depends(get_db)):
     entry = await _valid_entry(db, token)
     if entry.song_id is None:
-        name, artist, songs = await _collection(db, entry)
+        found = await _collection(db, entry)
         return ShareInfoResponse(
             token=token,
             expires_at=entry.expires_at.isoformat(),
             kind="album" if entry.album_id else "playlist",
-            name=name,
-            artist=artist,
+            name=found.name,
+            artist=found.artist,
             songs=[
                 SharedSong(
                     song_id=s.uuid,
                     properties=s.properties,
                     artwork_updated_at=s.artwork_updated_at,
                 )
-                for s in songs
+                for s in found.songs
             ],
         )
     song = await crud.get_song(db, entry.song_id)
@@ -307,26 +308,9 @@ async def download_collection_song(token: str, song_id: str, request: Request):
     return _serve_file(file_path, properties, request)
 
 
-class AddedResponse(BaseModel):
-    added: int
-
-
 class SavedPlaylistResponse(BaseModel):
     id: str
     name: str
-
-
-async def _add_to_library(db: AsyncSession, user_id: str, song_ids: list[str]) -> int:
-    """Adds the songs the user doesn't have yet; returns how many were new."""
-    if not song_ids:
-        return 0
-    result = await db.execute(
-        pg_insert(UserSong)
-        .values([{"user_id": user_id, "song_id": sid} for sid in song_ids])
-        .on_conflict_do_nothing()
-        .returning(UserSong.song_id)
-    )
-    return len(result.all())
 
 
 def _free_name(name: str, taken: set[str]) -> str:
@@ -349,8 +333,10 @@ async def add_shared_to_library(
     entry = await _valid_entry(db, token)
     if entry.song_id:
         raise HTTPException(status_code=404, detail="Not a collection link")
-    _, _, songs = await _collection(db, entry)
-    added = await _add_to_library(db, current_user.id, [s.uuid for s in songs])
+    songs = (await _collection(db, entry)).songs
+    added = await albums.add_songs_to_library(
+        db, current_user.id, [s.uuid for s in songs]
+    )
     await db.commit()
     return AddedResponse(added=added)
 
@@ -367,10 +353,11 @@ async def save_shared_playlist(
     entry = await _valid_entry(db, token)
     if not entry.playlist_id:
         raise HTTPException(status_code=404, detail="Not a playlist link")
-    name, _, songs = await _collection(db, entry)
+    found = await _collection(db, entry)
+    name, songs = found.name, found.songs
     taken = {p.name for p in await crud.list_playlists(db, current_user.id)}
     song_ids = [s.uuid for s in songs]
-    await _add_to_library(db, current_user.id, song_ids)
+    await albums.add_songs_to_library(db, current_user.id, song_ids)
     playlist = await crud.create_playlist(
         db, current_user.id, _free_name(name or "Shared playlist", taken)
     )
@@ -390,7 +377,8 @@ async def _zip_plan(token: str):
         entry = await _valid_entry(db, token)
         if entry.song_id:
             raise HTTPException(status_code=404, detail="Not a collection link")
-        name, _, songs = await _collection(db, entry)
+        found = await _collection(db, entry)
+        name, songs = found.name, found.songs
         rows = [(s.properties, s.file_path) for s in songs]
     entries = share_zip.plan(rows)
     if sum(e.size for e in entries) > share_zip.MAX_BYTES:

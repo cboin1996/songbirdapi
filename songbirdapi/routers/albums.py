@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from songbirdcore.models.itunes_api import ItunesApiSongModel
 
+from .schemas import AddedResponse
 from .. import albums, crud, itunes_lookup
 from ..database import get_db
 from ..dependencies import get_current_user
@@ -44,10 +45,6 @@ class MissingTracksResponse(BaseModel):
     missing: list[ItunesApiSongModel] | None
     # True when iTunes couldn't be reached in time: the web says "couldn't check iTunes".
     error: bool
-
-
-class AddedResponse(BaseModel):
-    added: int
 
 
 def _catalog_songs(listed) -> list[CatalogSong]:

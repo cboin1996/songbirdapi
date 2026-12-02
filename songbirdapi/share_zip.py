@@ -59,11 +59,10 @@ class Entry:
 def entry_names(rows: list[tuple[dict | None, str]]) -> list[str]:
     """'NN - <track> - <artist><ext>' per (properties, file path), in order.
 
-    Sanitised, at most 120 characters, and made unique with ' (2)', ' (3)' …
-    (ignoring case, as some filesystems do).
+    Sanitised and at most 120 characters. The leading number, which the cap
+    never reaches, keeps every name different.
     """
     width = max(2, len(str(len(rows))))
-    taken: set[str] = set()
     names = []
     for i, (props, path) in enumerate(rows, start=1):
         p = props or {}
@@ -73,13 +72,7 @@ def entry_names(rows: list[tuple[dict | None, str]]) -> list[str]:
         stem = safe_name(
             f"{i:0{width}d} - {track}" + (f" - {artist}" if artist else "")
         )
-        name, n = None, 1
-        while name is None or name.lower() in taken:
-            suffix = f" ({n})" if n > 1 else ""
-            name = stem[: MAX_NAME - len(ext) - len(suffix)].rstrip(" .") + suffix + ext
-            n += 1
-        taken.add(name.lower())
-        names.append(name)
+        names.append(stem[: MAX_NAME - len(ext)].rstrip(" .") + ext)
     return names
 
 

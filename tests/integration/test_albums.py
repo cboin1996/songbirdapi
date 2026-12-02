@@ -27,9 +27,11 @@ from songbirdapi.routes import (
     download_path,
     edit_job_path,
     edit_song_path,
+    LIBRARY_PUBLISH,
     library_song_path,
 )
 from songbirdapi.security import hash_password
+from songbirdapi.settings import SongbirdServerConfig
 
 from .conftest import _TestingSession
 
@@ -958,3 +960,64 @@ async def test_missing_tracks_of_another_users_private_album_is_404(
     resp = await test_client.get(album_missing_path(album_id), cookies=other)
     assert resp.status_code == 404
     assert itunes.calls == 0
+
+
+async def test_a_public_song_names_a_provider_album_that_only_private_songs_named(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    pid = _provider_id()
+    private, public = await songs(), await songs()
+    await tag(
+        test_client,
+        cookies,
+        private,
+        collectionName="Made Up",
+        artistName="Nobody",
+        collectionId=pid,
+    )
+    await tag(
+        test_client,
+        cookies,
+        public,
+        collectionName="Real Name",
+        artistName="Real Band",
+        collectionId=pid,
+    )
+    mine = await library(test_client, cookies)
+    album_id = mine[public.uuid]["album_id"]
+    assert (await catalog(test_client, cookies, album_id))["album"]["name"] == "Made Up"
+
+    resp = await test_client.post(
+        LIBRARY_PUBLISH, json={"song_ids": [public.uuid]}, cookies=cookies
+    )
+    assert resp.json() == {"published": 1}, resp.text
+    album = (await catalog(test_client, cookies, album_id))["album"]
+    assert (album["name"], album["artist"]) == ("Real Name", "Real Band")
+
+
+async def test_the_rerun_script_assigns_songs_left_without_an_album(
+    test_client, listener, songs
+):
+    from songbirdapi import database
+    from songbirdapi.scripts.assign_albums import assign_missing
+    from sqlalchemy import update
+
+    cookies = await login(test_client, listener)
+    a = await songs()
+    name = f"Orphan {uuid.uuid4().hex[:8]}"
+    # As an older API image writes tags: properties only.
+    async with _TestingSession() as db:
+        await db.execute(
+            update(Song)
+            .where(Song.uuid == a.uuid)
+            .values(properties={"collectionName": name, "artistName": "Band"})
+        )
+        await db.commit()
+    database.init_engine(SongbirdServerConfig().postgres_dsn)  # pyright: ignore
+    try:
+        assert await assign_missing() >= 1
+    finally:
+        await database.dispose_engine()
+    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+    assert (await catalog(test_client, cookies, album_id))["album"]["name"] == name

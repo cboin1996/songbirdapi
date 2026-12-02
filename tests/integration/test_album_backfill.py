@@ -123,6 +123,72 @@ def _fixtures(tag: str) -> list[tuple[str, dict]]:
             },
         ),
         ("f1", {"collectionName": "", "collectionId": "", "artistName": "Nobody"}),
+        # Whitespace beyond the space, trimmed as Python's str.strip() does.
+        (
+            "h1",
+            {
+                "collectionName": f"Tabbed {tag}\t",
+                "collectionId": "",
+                "artistName": "Tab",
+            },
+        ),
+        (
+            "h2",
+            {
+                "collectionName": f"\u00a0Tabbed {tag}\u3000",
+                "collectionId": "",
+                "artistName": "Tab\u00a0",
+            },
+        ),
+        (
+            "i1",
+            {
+                "collectionName": f"Nbsp {tag}",
+                "collectionId": "",
+                "artistName": "Nina\u00a0feat. X",
+            },
+        ),
+        (
+            "i2",
+            {"collectionName": f"Nbsp {tag}", "collectionId": "", "artistName": "Nina"},
+        ),
+        # Track counts: a whole JSON float counts; out of range or junk doesn't.
+        (
+            "j1",
+            {
+                "collectionName": f"Float {tag}",
+                "collectionId": str(int(itunes_id) + 1),
+                "artistName": "F",
+                "trackCount": 12.0,
+            },
+        ),
+        (
+            "k1",
+            {
+                "collectionName": f"Huge {tag}",
+                "collectionId": str(int(itunes_id) + 2),
+                "artistName": "H",
+                "trackCount": "2147483648",
+            },
+        ),
+        (
+            "l1",
+            {
+                "collectionName": f"Padded {tag}",
+                "collectionId": str(int(itunes_id) + 3),
+                "artistName": "P",
+                "trackCount": " 9 ",
+            },
+        ),
+        (
+            "m1",
+            {
+                "collectionName": f"Half {tag}",
+                "collectionId": str(int(itunes_id) + 4),
+                "artistName": "M",
+                "trackCount": 9.5,
+            },
+        ),
         (
             "g1",
             {"collectionName": f"Café {tag}", "collectionId": "", "artistName": "Ens"},
@@ -143,6 +209,12 @@ def _expected(tag: str) -> dict[frozenset, tuple]:
         frozenset({"d1"}): (f"Discovery {tag}", "Daft Punk", None),
         frozenset({"e1", "e2"}): (f"Hits {tag}", "Various Artists", None),
         frozenset({"g1", "g2"}): (f"Café {tag}", "Ens", None),
+        frozenset({"h1", "h2"}): (f"Tabbed {tag}", "Tab", None),
+        frozenset({"i1", "i2"}): (f"Nbsp {tag}", "Nina", None),
+        frozenset({"j1"}): (f"Float {tag}", "F", 12),
+        frozenset({"k1"}): (f"Huge {tag}", "H", None),
+        frozenset({"l1"}): (f"Padded {tag}", "P", 9),
+        frozenset({"m1"}): (f"Half {tag}", "M", None),
     }
 
 
@@ -224,7 +296,7 @@ async def test_upgrade_puts_existing_songs_on_albums(scratch_db):
 
     assert _grouping(rows) == _expected(tag)
     assert {r[0] for r in rows if r[1] is None} == {"f1"}
-    assert album_count == 6
+    assert album_count == len(_expected(tag))
 
 
 async def test_live_assignment_groups_like_the_backfill(test_client):

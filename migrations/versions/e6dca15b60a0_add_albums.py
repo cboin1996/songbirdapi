@@ -74,21 +74,48 @@ def upgrade() -> None:
 # The key rules, as in songbirdapi/albums.py: trimmed, NFC text; a real iTunes ID
 # is digits not starting with 0; the album artist is the album-artist tag, else
 # the track artist without a trailing feat./ft./featuring credit.
-_NAME = "btrim(normalize(coalesce(s.properties->>'collectionName', ''), NFC))"
+# _WS is every character Python's str.isspace() (and so str.strip() and re's
+# \s) treats as whitespace; Postgres' btrim and \s know only some of them.
+_WS = (
+    "[\\t\\n\\u000b\\f\\r\\u001c-\\u001f \\u0085\\u00a0\\u1680"
+    "\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+)
+
+
+def _trim(expr: str) -> str:
+    return f"regexp_replace({expr}, '^{_WS}+|{_WS}+$', '', 'g')"
+
+
+def _text(key: str) -> str:
+    return _trim(f"normalize(coalesce(s.properties->>'{key}', ''), NFC)")
+
+
+_NAME = _text("collectionName")
 _PROVIDER_ID = (
-    "CASE WHEN btrim(coalesce(s.properties->>'collectionId', '')) ~ '^[1-9][0-9]*$'"
-    " THEN btrim(s.properties->>'collectionId') END"
+    f"CASE WHEN {_text('collectionId')} ~ '^[1-9][0-9]*$'"
+    f" THEN {_text('collectionId')} END"
 )
 _ARTIST = (
-    "coalesce(nullif(btrim(normalize(coalesce(s.properties->>'collectionArtistName',"
-    " ''), NFC)), ''), btrim(regexp_replace(btrim(normalize(coalesce("
-    "s.properties->>'artistName', ''), NFC)),"
-    " '(\\s+|\\s*[(\\[]\\s*)(feat\\.?|ft\\.?|featuring)\\s+.*$', '', 'i')))"
+    f"coalesce(nullif({_text('collectionArtistName')}, ''), "
+    + _trim(
+        f"regexp_replace({_text('artistName')},"
+        f" '({_WS}+|{_WS}*[(\\[]{_WS}*)(feat\\.?|ft\\.?|featuring){_WS}+.*$',"
+        " '', 'i')"
+    )
+    + ")"
 )
+# A positive whole number up to 9999: a JSON number with no fraction, or a
+# string of digits. Nested CASEs, so no cast runs on a value it can't take.
+_COUNT = "s.properties->'trackCount'"
+_COUNT_TEXT = _trim(f"{_COUNT} #>> '{{}}'")
 _TRACK_COUNT = (
-    "CASE WHEN coalesce(s.properties->>'trackCount', '') ~ '^[0-9]+$'"
-    " AND (s.properties->>'trackCount')::int > 0"
-    " THEN (s.properties->>'trackCount')::int END"
+    f"CASE jsonb_typeof({_COUNT})"
+    f" WHEN 'number' THEN CASE WHEN ({_COUNT})::numeric BETWEEN 1 AND 9999"
+    f" AND ({_COUNT})::numeric = trunc(({_COUNT})::numeric)"
+    f" THEN ({_COUNT})::numeric::int END"
+    f" WHEN 'string' THEN CASE WHEN {_COUNT_TEXT} ~ '^[0-9]{{1,4}}$'"
+    f" THEN nullif(({_COUNT_TEXT})::int, 0) END"
+    " END"
 )
 
 

@@ -6,6 +6,7 @@ after committing. The migration that backfilled existing songs repeats the key
 rules below in SQL; keep the two in step (the backfill parity test checks it).
 """
 
+import math
 import re
 import unicodedata
 import uuid
@@ -47,11 +48,22 @@ def album_artist_of(properties: dict) -> str:
     return clean(_FEATURE.sub("", clean(properties.get("artistName"))))
 
 
+_TRACK_COUNT_DIGITS = re.compile(r"[0-9]{1,4}")
+
+
 def _track_count_of(properties: dict) -> int | None:
-    try:
-        count = int(properties.get("trackCount") or 0)
-    except (TypeError, ValueError):
+    """A positive whole number up to 9999: a JSON number with no fraction, or a
+    string of digits (trimmed). Anything else is no count."""
+    value = properties.get("trackCount")
+    if isinstance(value, bool):
         return None
+    if isinstance(value, (int, float)):
+        whole = math.isfinite(value) and value == int(value)
+        count = int(value) if whole and value <= 9999 else 0
+    elif isinstance(value, str) and _TRACK_COUNT_DIGITS.fullmatch(value.strip()):
+        count = int(value.strip())
+    else:
+        count = 0
     return count if count > 0 else None
 
 

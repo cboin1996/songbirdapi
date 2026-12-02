@@ -397,31 +397,66 @@ async def download_collection_zip(token: str):
     stats = {"bytes": 0}
     started = time.monotonic()
 
-    async def body():
-        # The slot is given back however the stream ends: done, failed, or the
-        # visitor cancelling (the generator is closed with CancelledError).
-        try:
-            async for chunk in iterate_in_threadpool(share_zip.stream(entries, stats)):
-                yield chunk
-        finally:
-            share_zip.release()
-            logger.info(
-                "share zip %s: %d bytes in %.1fs",
-                token[:8],
-                stats["bytes"],
-                time.monotonic() - started,
-            )
+    zip_bytes = share_zip.stream(entries, stats)
+
+    def done(outcome: str) -> None:
+        zip_bytes.close()  # its open file, if any; the thread has returned
+        share_zip.release()
+        logger.info(
+            "share zip %s: %s, %d bytes in %.1fs",
+            token[:8],
+            outcome,
+            stats["bytes"],
+            time.monotonic() - started,
+        )
 
     filename = f"{(name or 'songs')}.zip"
-    return StreamingResponse(
-        body(),
+    return _ZipResponse(
+        iterate_in_threadpool(zip_bytes),
+        on_done=done,
         media_type="application/zip",
         headers={
             "Content-Disposition": content_disposition(
                 share_zip.safe_name(filename[:-4])[:116] + ".zip"
-            )
+            ),
+            # Stream through a proxy as read, so the slot tracks the visitor.
+            "X-Accel-Buffering": "no",
         },
     )
+
+
+class _ZipResponse(StreamingResponse):
+    """A zip that gives its slot back however the response ends: finished,
+    failed, the visitor gone before the first byte (the body never starts, so
+    a `finally` inside it would never run), or the visitor no longer reading
+    (one chunk not taken within `share_zip.SEND_STALL_S`)."""
+
+    def __init__(self, content, *, on_done, **kwargs) -> None:
+        super().__init__(content, **kwargs)
+        self._on_done = on_done
+
+    async def __call__(self, scope, receive, send) -> None:
+        finished = False
+
+        async def send_or_give_up(message) -> None:
+            nonlocal finished
+            with anyio.fail_after(share_zip.SEND_STALL_S):
+                await send(message)
+            finished = message.get("more_body") is False
+
+        outcome = "cancelled"
+        try:
+            await super().__call__(scope, receive, send_or_give_up)
+            outcome = "done" if finished else "visitor left"
+        except TimeoutError:
+            outcome = "stalled"
+        except Exception:
+            outcome = "failed"
+            raise
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+            self._on_done(outcome)
 
 
 def _serve_file(file_path: str, properties: dict | None, request: Request):

@@ -16,6 +16,9 @@ from .filenames import MAX_NAME, safe_name
 MAX_CONCURRENT = 3
 MAX_BYTES = 2 * 1024**3
 CHUNK = 1024 * 1024
+# A visitor that takes longer than this to accept one chunk has stopped
+# reading; the zip ends so it can't hold a slot.
+SEND_STALL_S = 60.0
 
 _lock = threading.Lock()
 _in_use = 0

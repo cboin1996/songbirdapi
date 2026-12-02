@@ -533,6 +533,97 @@ async def test_a_fourth_zip_at_once_gets_429(test_client, owner, songs):
     assert share_zip.in_use() == 0
 
 
+async def _raw_get(path: str, receive, send) -> None:
+    """One GET straight into the app, so a test controls when the visitor
+    goes away and how fast it reads."""
+    from songbirdapi.server import app
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "https",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"test")],
+        "client": ("127.0.0.1", 1),
+        "server": ("test", 443),
+    }
+    await app(scope, receive, send)
+
+
+async def _zip_token(test_client, owner, songs) -> str:
+    from songbirdapi.routes import share_playlist_path
+
+    cookies = await login(test_client, owner)
+    a = await songs()
+    await tag(test_client, cookies, a, trackName="A")
+    await publish(a.uuid)
+    pid = await make_playlist(test_client, cookies, [a.uuid])
+    token = (await share(test_client, cookies, share_playlist_path(pid)))["token"]
+    signed_out(test_client)
+    return token
+
+
+async def test_a_visitor_leaving_before_the_first_byte_gives_the_slot_back(
+    test_client, owner, songs
+):
+    import anyio
+
+    from songbirdapi import share_zip
+    from songbirdapi.routes import share_zip_path
+
+    token = await _zip_token(test_client, owner, songs)
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        await anyio.sleep(1)  # the visitor is gone before the headers are out
+
+    try:
+        with anyio.fail_after(5):
+            await _raw_get(share_zip_path(token), receive, send)
+        assert share_zip.in_use() == 0
+    finally:
+        while share_zip.in_use():
+            share_zip.release()
+
+
+async def test_a_visitor_that_stops_reading_gives_the_slot_back(
+    test_client, owner, songs, monkeypatch
+):
+    import anyio
+
+    from songbirdapi import share_zip
+    from songbirdapi.routes import share_zip_path
+
+    token = await _zip_token(test_client, owner, songs)
+    monkeypatch.setattr(share_zip, "SEND_STALL_S", 0.2)
+    sent: list[dict] = []
+
+    async def receive():
+        await anyio.sleep_forever()  # never disconnects
+
+    async def send(message):
+        sent.append(message)
+        if message["type"] == "http.response.body":
+            await anyio.sleep_forever()  # and never reads
+
+    try:
+        with anyio.fail_after(5):
+            await _raw_get(share_zip_path(token), receive, send)
+        assert sent[0]["type"] == "http.response.start"
+        assert (b"x-accel-buffering", b"no") in sent[0]["headers"]
+        assert share_zip.in_use() == 0
+    finally:
+        while share_zip.in_use():
+            share_zip.release()
+
+
 async def test_a_song_link_has_no_zip(test_client, owner, songs):
     from songbirdapi.routes import share_zip_path
 

@@ -1348,7 +1348,8 @@ async def bulk_add_songs_to_playlist(
             PlaylistSong.playlist_id == playlist_id
         )
     )
-    max_pos = result.scalar_one_or_none() or -1
+    max_pos = result.scalar_one_or_none()
+    max_pos = -1 if max_pos is None else max_pos  # 0 is a real position
     existing_result = await db.execute(
         select(PlaylistSong.song_uuid).where(PlaylistSong.playlist_id == playlist_id)
     )
@@ -1374,7 +1375,8 @@ async def add_song_to_playlist(
             PlaylistSong.playlist_id == playlist_id
         )
     )
-    max_pos = result.scalar_one_or_none() or -1
+    max_pos = result.scalar_one_or_none()
+    max_pos = -1 if max_pos is None else max_pos  # 0 is a real position
     ps = PlaylistSong(
         playlist_id=playlist_id, song_uuid=song_uuid, position=max_pos + 1
     )

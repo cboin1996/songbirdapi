@@ -16,13 +16,14 @@ from fastapi.responses import (
 )
 from starlette.concurrency import iterate_in_threadpool
 from pydantic import BaseModel
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import albums, crud, share_zip
 from ..database import session_scope
 from ..dependencies import get_current_user, get_db
 from ..filenames import content_disposition, song_filename
-from ..models import Song, SongShareToken, User
+from ..models import Song, SongShareToken, User, UserSong
 
 router = APIRouter(prefix="/share", tags=["share"])
 logger = logging.getLogger("uvicorn.error")
@@ -284,6 +285,77 @@ async def download_collection_song(token: str, song_id: str, request: Request):
         song = await _collection_song(db, token, song_id)
         file_path, properties = song.file_path, song.properties
     return _serve_file(file_path, properties, request)
+
+
+class AddedResponse(BaseModel):
+    added: int
+
+
+class SavedPlaylistResponse(BaseModel):
+    id: str
+    name: str
+
+
+async def _add_to_library(db: AsyncSession, user_id: str, song_ids: list[str]) -> int:
+    """Adds the songs the user doesn't have yet; returns how many were new."""
+    if not song_ids:
+        return 0
+    result = await db.execute(
+        pg_insert(UserSong)
+        .values([{"user_id": user_id, "song_id": sid} for sid in song_ids])
+        .on_conflict_do_nothing()
+        .returning(UserSong.song_id)
+    )
+    return len(result.all())
+
+
+def _free_name(name: str, taken: set[str]) -> str:
+    """`name`, or 'name (2)', 'name (3)' … whichever isn't taken (ignoring case)."""
+    lowered = {t.lower() for t in taken}
+    candidate, n = name, 1
+    while candidate.lower() in lowered:
+        n += 1
+        candidate = f"{name} ({n})"
+    return candidate
+
+
+@router.post("/{token}/library", response_model=AddedResponse)
+async def add_shared_to_library(
+    token: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """A collection link's public songs into the visitor's library."""
+    entry = await _valid_entry(db, token)
+    if entry.song_id:
+        raise HTTPException(status_code=404, detail="Not a collection link")
+    _, _, songs = await _collection(db, entry)
+    added = await _add_to_library(db, current_user.id, [s.uuid for s in songs])
+    await db.commit()
+    return AddedResponse(added=added)
+
+
+@router.post("/{token}/playlist", response_model=SavedPlaylistResponse)
+async def save_shared_playlist(
+    token: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """A one-time copy of a playlist link: a playlist of the visitor's own with
+    the same name (numbered on a clash) and songs in the same order, each also
+    added to their library."""
+    entry = await _valid_entry(db, token)
+    if not entry.playlist_id:
+        raise HTTPException(status_code=404, detail="Not a playlist link")
+    name, _, songs = await _collection(db, entry)
+    taken = {p.name for p in await crud.list_playlists(db, current_user.id)}
+    song_ids = [s.uuid for s in songs]
+    await _add_to_library(db, current_user.id, song_ids)
+    playlist = await crud.create_playlist(
+        db, current_user.id, _free_name(name or "Shared playlist", taken)
+    )
+    await crud.bulk_add_songs_to_playlist(db, playlist.id, song_ids)
+    return SavedPlaylistResponse(id=playlist.id, name=playlist.name)
 
 
 BUSY = "busy, try again in a minute"

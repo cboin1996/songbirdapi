@@ -456,7 +456,7 @@ async def test_the_zip_names_entries_safely_with_real_extensions(
     assert entries["02 - Same - Band.m4a"].startswith(b"audio-")
 
 
-def test_entry_names_are_capped_and_never_collide():
+async def test_entry_names_are_capped_and_never_collide():
     from songbirdapi.share_zip import entry_names
 
     long = {"trackName": "B" * 300, "artistName": "Band"}
@@ -542,3 +542,131 @@ async def test_a_song_link_has_no_zip(test_client, owner, songs):
     token = (await share(test_client, cookies, share_song_path(a.uuid)))["token"]
     signed_out(test_client)
     assert (await test_client.get(share_zip_path(token))).status_code == 404
+
+
+# --- signed-in visitors ------------------------------------------------------------------
+
+
+async def _library_ids(client, cookies) -> set[str]:
+    resp = await client.get(SONGS_LIBRARY, cookies=cookies)
+    return {r["uuid"] for r in resp.json()}
+
+
+async def test_add_to_library_from_a_link_adds_its_public_songs_only(
+    test_client, owner, stranger, songs
+):
+    from songbirdapi.routes import share_library_path
+
+    cookies = await login(test_client, owner)
+    pub, priv = await songs(), await songs()
+    await tag(test_client, cookies, pub, trackName="Pub", collectionName="Shared LP")
+    await tag(
+        test_client,
+        cookies,
+        priv,
+        trackName="Priv",
+        trackNumber=2,
+        collectionName="Shared LP",
+    )
+    await publish(pub.uuid)
+    album_id = await album_of(test_client, cookies, pub)
+    token = (await share(test_client, cookies, share_album_path(album_id)))["token"]
+
+    signed_out(test_client)
+    assert (await test_client.post(share_library_path(token))).status_code == 401
+
+    visitor = await login(test_client, stranger)
+    resp = await test_client.post(share_library_path(token), cookies=visitor)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"added": 1}
+    assert await _library_ids(test_client, visitor) == {pub.uuid}
+    # Again: nothing new.
+    resp = await test_client.post(share_library_path(token), cookies=visitor)
+    assert resp.json() == {"added": 0}
+
+
+async def test_save_as_my_playlist_copies_order_name_and_library(
+    test_client, owner, stranger, songs
+):
+    from songbirdapi.routes import playlist_songs_path, share_save_playlist_path
+
+    cookies = await login(test_client, owner)
+    a, b, c, priv = await songs(), await songs(), await songs(), await songs()
+    for i, s in enumerate((a, b, c, priv), start=1):
+        await tag(test_client, cookies, s, trackName=f"T{i}", trackNumber=i)
+    for s in (a, b, c):
+        await publish(s.uuid)
+    pid = await make_playlist(test_client, cookies, [c.uuid, priv.uuid, a.uuid, b.uuid])
+    token = (await share(test_client, cookies, share_playlist_path(pid)))["token"]
+
+    visitor = await login(test_client, stranger)
+    names = []
+    for _ in range(3):
+        resp = await test_client.post(share_save_playlist_path(token), cookies=visitor)
+        assert resp.status_code == 200, resp.text
+        names.append(resp.json()["name"])
+        mine = resp.json()["id"]
+        order = await test_client.get(playlist_songs_path(mine), cookies=visitor)
+        assert [s["uuid"] for s in order.json()] == [c.uuid, a.uuid, b.uuid]
+    # The owner's own name, then numbered copies on a clash.
+    assert names == ["Mix", "Mix (2)", "Mix (3)"]
+    assert await _library_ids(test_client, visitor) == {a.uuid, b.uuid, c.uuid}
+
+
+async def test_save_as_my_playlist_is_for_playlist_links_and_signed_in(
+    test_client, owner, stranger, songs
+):
+    from songbirdapi.routes import share_save_playlist_path
+
+    cookies = await login(test_client, owner)
+    a = await songs()
+    await tag(test_client, cookies, a, trackName="A")
+    await publish(a.uuid)
+    album_token = (
+        await share(
+            test_client,
+            cookies,
+            share_album_path(await album_of(test_client, cookies, a)),
+        )
+    )["token"]
+    pid = await make_playlist(test_client, cookies, [a.uuid])
+    pl_token = (await share(test_client, cookies, share_playlist_path(pid)))["token"]
+
+    signed_out(test_client)
+    assert (
+        await test_client.post(share_save_playlist_path(pl_token))
+    ).status_code == 401
+    visitor = await login(test_client, stranger)
+    resp = await test_client.post(
+        share_save_playlist_path(album_token), cookies=visitor
+    )
+    assert resp.status_code == 404
+
+
+async def test_bulk_add_after_a_single_song_appends_in_order(test_client, owner, songs):
+    """Position 0 is a real position: the next songs go after it, not beside it."""
+    from songbirdapi.routes import playlist_songs_path
+
+    cookies = await login(test_client, owner)
+    a, b, c = await songs(), await songs(), await songs()
+    pid = await make_playlist(test_client, cookies, [a.uuid])
+    resp = await test_client.post(
+        playlist_songs_bulk_path(pid),
+        json={"song_uuids": [b.uuid, c.uuid]},
+        cookies=cookies,
+    )
+    assert resp.status_code in (200, 201, 204)
+    async with _TestingSession() as db:
+        from sqlalchemy import select
+        from songbirdapi.models import PlaylistSong
+
+        rows = (
+            await db.execute(
+                select(PlaylistSong.song_uuid, PlaylistSong.position)
+                .where(PlaylistSong.playlist_id == pid)
+                .order_by(PlaylistSong.position)
+            )
+        ).all()
+    assert [tuple(r) for r in rows] == [(a.uuid, 0), (b.uuid, 1), (c.uuid, 2)]
+    order = await test_client.get(playlist_songs_path(pid), cookies=cookies)
+    assert [s["uuid"] for s in order.json()] == [a.uuid, b.uuid, c.uuid]

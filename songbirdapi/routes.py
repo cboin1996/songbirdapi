@@ -209,3 +209,13 @@ SETTINGS = f"{V1}/settings"
 # Health / Version
 HEALTH = f"{V1}/health"
 VERSION = f"{V1}/version"
+
+
+def share_library_path(token: str) -> str:
+    """Signed in: add a collection link's public songs to your library."""
+    return f"{V1}/share/{token}/library"
+
+
+def share_save_playlist_path(token: str) -> str:
+    """Signed in: copy a playlist link into a playlist of your own."""
+    return f"{V1}/share/{token}/playlist"

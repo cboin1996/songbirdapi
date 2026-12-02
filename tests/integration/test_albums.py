@@ -16,6 +16,8 @@ from songbirdapi import crud
 from songbirdapi.models import Album, Role, Song, User
 from songbirdapi.routes import (
     ALBUMS,
+    album_library_path,
+    album_path,
     AUTH_LOGIN,
     PROPERTIES,
     SONGS_LIBRARY,
@@ -559,3 +561,190 @@ async def test_an_album_pick_needs_an_id_or_a_name(test_client, listener, songs)
         cookies=cookies,
     )
     assert resp.status_code == 422
+
+
+# --- one album: the catalog list, counts, add to library ---------------------------
+
+
+async def publish(song_id: str) -> None:
+    async with _TestingSession() as db:
+        await crud.publish_song(db, song_id)
+
+
+async def remove_from_library(user_id: str, song_id: str) -> None:
+    async with _TestingSession() as db:
+        await crud.remove_from_library(db, user_id, song_id)
+
+
+async def catalog(client, cookies, album_id) -> dict:
+    resp = await client.get(album_path(album_id), cookies=cookies)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def test_after_an_edit_the_catalog_lists_the_track_once(
+    test_client, listener, songs, fake_editor
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    name = f"Edited {uuid.uuid4().hex[:8]}"
+    await tag(test_client, cookies, a, collectionName=name, trackName="One")
+    await publish(a.uuid)
+    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+
+    new_id = await edit_album(test_client, cookies, a, {"id": album_id})
+    try:
+        body = await catalog(test_client, cookies, album_id)
+        assert [(s["uuid"], s["in_library"]) for s in body["songs"]] == [(new_id, True)]
+        assert body["album"]["in_library_count"] == 1
+    finally:
+        await cleanup(new_id)
+
+
+async def test_catalog_lists_my_songs_then_public_ones_and_collapses_duplicates(
+    test_client, listener, other_listener, songs
+):
+    cookies = await login(test_client, listener)
+    name = f"Catalog {uuid.uuid4().hex[:8]}"
+    one, two, two_again, three = (
+        await songs(),
+        await songs(),
+        await songs(),
+        await songs(),
+    )
+    await tag(
+        test_client, cookies, one, collectionName=name, trackName="One", trackNumber=1
+    )
+    await tag(
+        test_client, cookies, two, collectionName=name, trackName="Two", trackNumber=2
+    )
+    await tag(
+        test_client,
+        cookies,
+        two_again,
+        collectionName=name,
+        trackName="two",
+        trackNumber=2,
+    )
+    await tag(
+        test_client,
+        cookies,
+        three,
+        collectionName=name,
+        trackName="Three",
+        trackNumber=3,
+    )
+    for s in (one, two, two_again):
+        await publish(s.uuid)
+    album_id = (await library(test_client, cookies))[one.uuid]["album_id"]
+
+    # The other listener holds track 3 (private to the first: not theirs) and
+    # nothing else; they see the public songs, the older "Two" once.
+    other = await login(test_client, other_listener)
+    body = await catalog(test_client, other, album_id)
+    assert [s["uuid"] for s in body["songs"]] == [one.uuid, two.uuid]
+    assert body["album"]["in_library_count"] == 0
+    assert body["album"]["song_count"] == 2
+
+    # Mine first: track 3 is in my library, the public 1 and 2 are not.
+    await remove_from_library(listener.id, one.uuid)
+    await remove_from_library(listener.id, two.uuid)
+    await remove_from_library(listener.id, two_again.uuid)
+    body = await catalog(test_client, cookies, album_id)
+    assert [(s["uuid"], s["in_library"]) for s in body["songs"]] == [
+        (three.uuid, True),
+        (one.uuid, False),
+        (two.uuid, False),
+    ]
+
+
+async def test_search_shows_in_library_x_of_y_or_a_song_count(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    word = uuid.uuid4().hex[:8]
+    itunes_id = str(3_000_000 + int(uuid.uuid4().int % 1_000_000))
+    a, b, c = await songs(), await songs(), await songs()
+    await tag(
+        test_client,
+        cookies,
+        a,
+        collectionName=f"Store {word}",
+        collectionId=itunes_id,
+        trackCount=12,
+        trackName="A",
+    )
+    await tag(
+        test_client,
+        cookies,
+        b,
+        collectionName=f"Store {word}",
+        collectionId=itunes_id,
+        trackCount=12,
+        trackName="B",
+        trackNumber=2,
+    )
+    await tag(test_client, cookies, c, collectionName=f"Tape {word}", trackName="C")
+
+    items = {r["name"]: r for r in (await search(test_client, cookies, word))["items"]}
+    assert items[f"Store {word}"]["in_library_count"] == 2
+    assert items[f"Store {word}"]["track_count"] == 12
+    assert items[f"Store {word}"]["song_count"] == 2
+    assert items[f"Tape {word}"]["track_count"] is None
+    assert items[f"Tape {word}"]["song_count"] == 1
+
+
+async def test_add_album_to_library_adds_its_public_songs(
+    test_client, listener, other_listener, songs
+):
+    cookies = await login(test_client, listener)
+    name = f"Adds {uuid.uuid4().hex[:8]}"
+    one, two, private = await songs(), await songs(), await songs()
+    await tag(test_client, cookies, one, collectionName=name, trackName="One")
+    await tag(
+        test_client, cookies, two, collectionName=name, trackName="Two", trackNumber=2
+    )
+    await tag(
+        test_client,
+        cookies,
+        private,
+        collectionName=name,
+        trackName="Mine",
+        trackNumber=3,
+    )
+    await publish(one.uuid)
+    await publish(two.uuid)
+    album_id = (await library(test_client, cookies))[one.uuid]["album_id"]
+
+    other = await login(test_client, other_listener)
+    resp = await test_client.post(album_library_path(album_id), cookies=other)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"added": 2}
+    assert set(await library(test_client, other)) >= {one.uuid, two.uuid}
+    assert private.uuid not in await library(test_client, other)
+    body = await catalog(test_client, other, album_id)
+    assert body["album"]["in_library_count"] == 2
+    # Again: nothing new.
+    resp = await test_client.post(album_library_path(album_id), cookies=other)
+    assert resp.json() == {"added": 0}
+    for s in (one, two):
+        await remove_from_library(other_listener.id, s.uuid)
+
+
+async def test_another_users_private_album_is_404(
+    test_client, listener, other_listener, songs
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    await tag(test_client, cookies, a, collectionName=f"Hidden {uuid.uuid4().hex[:8]}")
+    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+    other = await login(test_client, other_listener)
+    assert (
+        await test_client.get(album_path(album_id), cookies=other)
+    ).status_code == 404
+    assert (
+        await test_client.post(album_library_path(album_id), cookies=other)
+    ).status_code == 404
+    assert (
+        await test_client.get(album_path("nope"), cookies=cookies)
+    ).status_code == 404

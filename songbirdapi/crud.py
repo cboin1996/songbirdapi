@@ -172,6 +172,8 @@ async def search_songs(
             Song.parent_song_id.is_(None),
             search_col.ilike(pattern),
         )
+        # A stable order, so a larger limit (show more) only appends.
+        .order_by(Song.created_at, Song.uuid)
         .limit(limit)
     )
     return list(result.scalars().all())

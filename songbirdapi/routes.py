@@ -155,6 +155,10 @@ def album_path(album_id: str) -> str:
     return f"{ALBUMS}/{album_id}"
 
 
+def album_library_path(album_id: str) -> str:
+    return f"{ALBUMS}/{album_id}/library"
+
+
 # Share
 def share_song_path(song_id: str) -> str:
     return f"{V1}/share/songs/{song_id}"

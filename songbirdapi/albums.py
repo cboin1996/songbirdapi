@@ -211,3 +211,111 @@ async def prune_album(db: AsyncSession, album_id: str | None) -> None:
         )
     )
     await db.commit()
+
+
+# --- the catalog list: what album search and an opened search result show ---------
+
+
+def _int(value, default: int) -> int:
+    try:
+        return int(str(value).split("/")[0])
+    except (TypeError, ValueError):
+        return default
+
+
+def _track_key(song: Song) -> tuple:
+    """Disc, then track, with untagged tracks last by title (as the web sorts)."""
+    p = song.properties or {}
+    track = _int(p.get("trackNumber"), 0)
+    return (
+        _int(p.get("discNumber"), 1),
+        0 if track > 0 else 1,
+        track,
+        clean(p.get("trackName")).lower(),
+        song.uuid,
+    )
+
+
+def _root(song: Song) -> str:
+    return song.root_song_id or song.uuid
+
+
+async def catalog_lists(
+    db: AsyncSession, user_id: str, album_ids: list[str]
+) -> dict[str, list[tuple[Song, bool]]]:
+    """Each album's catalog list as (song, in the caller's library).
+
+    1. the caller's library songs on the album;
+    2. then public songs not in their library, skipping one when their library
+       holds an edit of it (same root); the editor's hidden copies are never
+       public, so they never show;
+    3. public duplicates (an original and a published edit) collapse to one per
+       (disc, track, lower-cased name), keeping the oldest.
+
+    Two queries for any number of albums.
+    """
+    if not album_ids:
+        return {}
+    mine = (
+        select(UserSong.song_id)
+        .where(UserSong.song_id == Song.uuid, UserSong.user_id == user_id)
+        .exists()
+    )
+    rows = (
+        await db.execute(
+            select(Song, mine.label("in_library")).where(
+                Song.album_id.in_(album_ids), or_(Song.owner_id.is_(None), mine)
+            )
+        )
+    ).all()
+    public_roots = {_root(s) for s, had in rows if not had}
+    had_roots: set[str] = set()
+    if public_roots:
+        root = func.coalesce(Song.root_song_id, Song.uuid)
+        had_roots = set(
+            (
+                await db.execute(
+                    select(root)
+                    .join(UserSong, UserSong.song_id == Song.uuid)
+                    .where(UserSong.user_id == user_id, root.in_(public_roots))
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    lists: dict[str, list[tuple[Song, bool]]] = {}
+    for album_id in album_ids:
+        on_album = [(s, had) for s, had in rows if s.album_id == album_id]
+        library = sorted((s for s, had in on_album if had), key=_track_key)
+        public = sorted(
+            (s for s, had in on_album if not had and _root(s) not in had_roots),
+            key=lambda s: (s.created_at, s.uuid),
+        )
+        kept: dict[tuple, Song] = {}
+        for s in public:
+            p = s.properties or {}
+            key = (
+                _int(p.get("discNumber"), 1),
+                _int(p.get("trackNumber"), 0),
+                clean(p.get("trackName")).lower(),
+            )
+            kept.setdefault(key, s)
+        lists[album_id] = [(s, True) for s in library] + [
+            (s, False) for s in sorted(kept.values(), key=_track_key)
+        ]
+    return lists
+
+
+async def add_to_library(db: AsyncSession, user_id: str, album_id: str) -> int:
+    """Adds the album's catalog songs the caller doesn't have. Returns how many."""
+    listed = (await catalog_lists(db, user_id, [album_id]))[album_id]
+    new = [s.uuid for s, had in listed if not had]
+    if new:
+        await db.execute(
+            insert(UserSong)
+            .values([{"user_id": user_id, "song_id": song_id} for song_id in new])
+            .on_conflict_do_nothing()
+        )
+    await db.commit()
+    return len(new)

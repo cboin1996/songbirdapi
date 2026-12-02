@@ -1340,6 +1340,20 @@ async def get_playlist_songs(db: AsyncSession, playlist_id: str) -> list[Song]:
     return list(result.scalars().all())
 
 
+async def playlist_has_song(db: AsyncSession, playlist_id: str, song_uuid: str) -> bool:
+    result = await db.execute(
+        select(
+            select(PlaylistSong.song_uuid)
+            .where(
+                PlaylistSong.playlist_id == playlist_id,
+                PlaylistSong.song_uuid == song_uuid,
+            )
+            .exists()
+        )
+    )
+    return bool(result.scalar())
+
+
 async def bulk_add_songs_to_playlist(
     db: AsyncSession, playlist_id: str, song_uuids: list[str]
 ) -> None:

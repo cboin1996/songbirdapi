@@ -315,6 +315,18 @@ async def test_an_album_link_lists_every_public_song_once_and_no_private_edit(
     assert body["name"] == name
     assert body["artist"] == "Artist"
     assert [s["song_id"] for s in body["songs"]] == [one.uuid, two.uuid]
+    # Only the listed songs download: not the collapsed duplicate, not the private one.
+    signed_out(test_client)
+    assert (
+        await test_client.get(share_song_download_path(token, two.uuid))
+    ).status_code == 200
+    for hidden in (two_again, mine):
+        assert (
+            await test_client.get(share_song_download_path(token, hidden.uuid))
+        ).status_code == 404
+    assert (
+        await test_client.get(share_song_artwork_path(token, mine.uuid))
+    ).status_code == 404
 
 
 async def test_a_deleted_or_emptied_collection_is_gone(test_client, owner, songs):

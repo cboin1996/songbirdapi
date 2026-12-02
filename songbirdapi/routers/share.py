@@ -159,17 +159,34 @@ async def _song_link_song(db: AsyncSession, token: str) -> Song:
     return song
 
 
-async def _collection_song(db: AsyncSession, token: str, song_id: str) -> Song:
+async def _collection_song(
+    db: AsyncSession, token: str, song_id: str, *, exact: bool = True
+) -> Song:
     """A song through a collection link: 404 unless it is in the link's set now.
-    A song link gets 404 here."""
+    A song link gets 404 here.
+
+    One song and one membership check, not the whole set: a collection page
+    asks for every row's artwork. `exact=False` (artwork) skips the album's
+    duplicate collapse, which only picks between public songs.
+    """
     entry = await _valid_entry(db, token)
     if entry.song_id:
         raise HTTPException(status_code=404, detail="Song not found")
-    _, _, songs = await _collection(db, entry)
-    for song in songs:
-        if song.uuid == song_id:
-            return song
-    raise HTTPException(status_code=404, detail="Song not found")
+    song = await crud.get_song(db, song_id)
+    if song is None or song.owner_id is not None:
+        raise HTTPException(status_code=404, detail="Song not found")
+    if entry.album_id:
+        member = song.album_id == entry.album_id and (
+            not exact
+            or any(
+                s.uuid == song_id for s in await albums.public_songs(db, entry.album_id)
+            )
+        )
+    else:
+        member = await crud.playlist_has_song(db, entry.playlist_id, song_id)
+    if not member:
+        raise HTTPException(status_code=404, detail="Song not found")
+    return song
 
 
 @router.get("/{token}/info", response_model=ShareInfoResponse)
@@ -212,7 +229,7 @@ async def _serve_share_artwork(
         if song_id is None:
             song = await _song_link_song(db, token)
         else:
-            song = await _collection_song(db, token, song_id)
+            song = await _collection_song(db, token, song_id, exact=False)
         path = (
             song.artwork_thumb
             if size == "thumb"

@@ -319,3 +319,41 @@ async def add_to_library(db: AsyncSession, user_id: str, album_id: str) -> int:
         )
     await db.commit()
     return len(new)
+
+
+def _number_and_name(p: dict) -> tuple[int, int, str]:
+    return (
+        _int(p.get("discNumber"), 1),
+        _int(p.get("trackNumber"), 0),
+        clean(p.get("trackName")).lower(),
+    )
+
+
+def missing_tracks(provider_tracks: list[dict], catalog: list[Song]) -> list[dict]:
+    """Provider tracks no catalog song stands for.
+
+    A track is there when a catalog song has its (disc, track); when either
+    side's track number is 0, a song with the same trimmed, lower-cased name.
+    """
+    have = [_number_and_name(s.properties or {}) for s in catalog]
+    numbered = {(d, t) for d, t, _ in have if t > 0}
+    names_any = {n for _, _, n in have}
+    names_unnumbered = {n for _, t, n in have if t == 0}
+    missing = []
+    for track in provider_tracks:
+        disc, number, name = _number_and_name(track)
+        if number > 0 and (disc, number) in numbered:
+            continue
+        if number == 0 and name in names_any:
+            continue
+        if number > 0 and name in names_unnumbered:
+            continue
+        missing.append(track)
+    return missing
+
+
+async def set_track_count(db: AsyncSession, album: Album, count: int | None) -> None:
+    """The provider's count wins over the tags'. Commits when it changes."""
+    if count and album.track_count != count:
+        album.track_count = count
+        await db.commit()

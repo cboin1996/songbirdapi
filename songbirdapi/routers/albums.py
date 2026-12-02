@@ -2,7 +2,9 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import albums, crud
+from songbirdcore.models.itunes_api import ItunesApiSongModel
+
+from .. import albums, crud, itunes_lookup
 from ..database import get_db
 from ..dependencies import get_current_user
 from ..models import User
@@ -16,6 +18,8 @@ class AlbumResult(AlbumSummary):
     # track_count the web shows "N songs", N = song_count.
     in_library_count: int
     song_count: int
+    # "itunes" when the album has a provider id (missing tracks can be checked).
+    provider: str | None = None
 
 
 class AlbumSearchResponse(BaseModel):
@@ -32,13 +36,31 @@ class AlbumDetail(BaseModel):
     songs: list[CatalogSong]
 
 
+class MissingTracksResponse(BaseModel):
+    album: AlbumResult
+    # The catalog list, so the page still has the server's tracks when iTunes fails.
+    songs: list[CatalogSong]
+    # iTunes tracks no catalog song stands for; null when not checked or failed.
+    missing: list[ItunesApiSongModel] | None
+    # True when iTunes couldn't be reached in time: the web says "couldn't check iTunes".
+    error: bool
+
+
 class AddedResponse(BaseModel):
     added: int
+
+
+def _catalog_songs(listed) -> list[CatalogSong]:
+    return [
+        CatalogSong(**SongResponse.model_validate(s).model_dump(), in_library=had)
+        for s, had in listed
+    ]
 
 
 def _result(album, listed) -> AlbumResult:
     return AlbumResult(
         **crud.album_summary(album),
+        provider=album.provider,
         in_library_count=sum(1 for _, had in listed if had),
         song_count=len(listed),
     )
@@ -81,10 +103,36 @@ async def get_album(
     listed = (await albums.catalog_lists(db, current_user.id, [album.id]))[album.id]
     return AlbumDetail(
         album=_result(album, listed),
-        songs=[
-            CatalogSong(**SongResponse.model_validate(s).model_dump(), in_library=had)
-            for s, had in listed
-        ],
+        songs=_catalog_songs(listed),
+    )
+
+
+@router.get("/{album_id}/missing", response_model=MissingTracksResponse)
+async def get_missing_tracks(
+    album_id: str = Path(..., max_length=64),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """The album's iTunes tracks that no song on the server stands for."""
+    album = await _visible_or_404(db, current_user.id, album_id)
+    missing, error = None, False
+    if album.provider == albums.ITUNES and album.provider_id:
+        try:
+            tracks, count = await itunes_lookup.album_tracks(album.provider_id)
+        except itunes_lookup.LookupFailed:
+            error = True
+        else:
+            await albums.set_track_count(db, album, count)
+    listed = (await albums.catalog_lists(db, current_user.id, [album.id]))[album.id]
+    if album.provider == albums.ITUNES and not error and album.provider_id:
+        missing = albums.missing_tracks(
+            [t.model_dump() for t in tracks], [s for s, _ in listed]
+        )
+    return MissingTracksResponse(
+        album=_result(album, listed),
+        songs=_catalog_songs(listed),
+        missing=missing,
+        error=error,
     )
 
 

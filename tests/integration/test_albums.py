@@ -17,6 +17,7 @@ from songbirdapi.models import Album, Role, Song, User
 from songbirdapi.routes import (
     ALBUMS,
     album_library_path,
+    album_missing_path,
     album_path,
     AUTH_LOGIN,
     PROPERTIES,
@@ -748,3 +749,185 @@ async def test_another_users_private_album_is_404(
     assert (
         await test_client.get(album_path("nope"), cookies=cookies)
     ).status_code == 404
+
+
+# --- missing tracks (iTunes lookup, stubbed at its HTTP boundary) --------------------
+
+
+def _provider_id() -> str:
+    return str(4_000_000 + int(uuid.uuid4().int % 1_000_000))
+
+
+def _itunes_track(n: int, name: str, provider_id: str, disc: int = 1) -> dict:
+    return {
+        "wrapperType": "track",
+        "kind": "song",
+        "trackName": name,
+        "artistName": "Band",
+        "collectionName": "Store Album",
+        "collectionId": int(provider_id),
+        "artworkUrl100": "https://example.com/a.jpg",
+        "primaryGenreName": "Rock",
+        "trackNumber": n,
+        "trackCount": 4,
+        "discNumber": disc,
+        "discCount": 1,
+        "releaseDate": "2001-05-01T07:00:00Z",
+    }
+
+
+@pytest.fixture
+def itunes(monkeypatch):
+    """The lookup's HTTP call, faked. Set .body or .error; .calls counts requests."""
+    from songbirdapi import itunes_lookup
+
+    class Fake:
+        body: dict = {"results": []}
+        error: Exception | None = None
+        calls = 0
+
+    fake = Fake()
+
+    def get(url, params, timeout):
+        fake.calls += 1
+        assert url == "https://itunes.apple.com/lookup"
+        assert params["id"].isdigit()
+        assert timeout == 5
+        if fake.error:
+            raise fake.error
+        return fake.body
+
+    monkeypatch.setattr(itunes_lookup, "_http_get", get)
+    return fake
+
+
+async def _store_album(client, cookies, songs, provider_id, tracks):
+    """Songs on one iTunes album; tracks: (number, name). Returns the album id."""
+    made = []
+    for n, name in tracks:
+        s = await songs()
+        await tag(
+            client,
+            cookies,
+            s,
+            collectionName="Store Album",
+            collectionId=provider_id,
+            artistName="Band",
+            trackName=name,
+            trackNumber=n,
+            trackCount=10,
+        )
+        made.append(s)
+    return (await library(client, cookies))[made[0].uuid]["album_id"]
+
+
+async def test_missing_tracks_match_by_disc_and_track_number(
+    test_client, listener, songs, itunes
+):
+    cookies = await login(test_client, listener)
+    pid = _provider_id()
+    album_id = await _store_album(
+        test_client, cookies, songs, pid, [(1, "One"), (3, "Three (Remix)")]
+    )
+    itunes.body = {
+        "results": [
+            {"wrapperType": "collection", "collectionId": int(pid), "trackCount": 4},
+            _itunes_track(1, "One", pid),
+            _itunes_track(2, "Two", pid),
+            _itunes_track(3, "Three", pid),
+            _itunes_track(4, "Four", pid),
+        ]
+    }
+    resp = await test_client.get(album_missing_path(album_id), cookies=cookies)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["error"] is False
+    assert [(t["trackNumber"], t["trackName"]) for t in body["missing"]] == [
+        (2, "Two"),
+        (4, "Four"),
+    ]
+    assert body["missing"][0]["releaseDate"] == "2001"
+    assert len(body["songs"]) == 2
+    # The provider's count replaces the tags' 10.
+    assert body["album"]["track_count"] == 4
+    assert (await catalog(test_client, cookies, album_id))["album"]["track_count"] == 4
+
+
+async def test_missing_tracks_match_by_name_when_a_number_is_zero(
+    test_client, listener, songs, itunes
+):
+    cookies = await login(test_client, listener)
+    pid = _provider_id()
+    album_id = await _store_album(
+        test_client, cookies, songs, pid, [(0, "  Intro "), (2, "Two")]
+    )
+    itunes.body = {
+        "results": [
+            {"wrapperType": "collection", "collectionId": int(pid), "trackCount": 3},
+            _itunes_track(1, "intro", pid),
+            _itunes_track(2, "Two", pid),
+            _itunes_track(3, "Outro", pid),
+        ]
+    }
+    body = (await test_client.get(album_missing_path(album_id), cookies=cookies)).json()
+    assert [t["trackName"] for t in body["missing"]] == ["Outro"]
+
+
+async def test_a_slow_itunes_gives_the_server_tracks_and_an_error_flag(
+    test_client, listener, songs, itunes
+):
+    import requests
+
+    cookies = await login(test_client, listener)
+    album_id = await _store_album(
+        test_client, cookies, songs, _provider_id(), [(1, "One")]
+    )
+    itunes.error = requests.Timeout("slow")
+    resp = await test_client.get(album_missing_path(album_id), cookies=cookies)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["error"] is True
+    assert body["missing"] is None
+    assert [s["properties"]["trackName"] for s in body["songs"]] == ["One"]
+    assert body["album"]["track_count"] == 10
+
+
+async def test_the_lookup_is_cached_by_provider_id(
+    test_client, listener, songs, itunes
+):
+    cookies = await login(test_client, listener)
+    pid = _provider_id()
+    album_id = await _store_album(test_client, cookies, songs, pid, [(1, "One")])
+    itunes.body = {
+        "results": [_itunes_track(1, "One", pid), _itunes_track(2, "Two", pid)]
+    }
+    for _ in range(2):
+        resp = await test_client.get(album_missing_path(album_id), cookies=cookies)
+        assert [t["trackName"] for t in resp.json()["missing"]] == ["Two"]
+    assert itunes.calls == 1
+
+
+async def test_an_album_with_no_provider_has_nothing_to_check(
+    test_client, listener, songs, itunes
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    await tag(test_client, cookies, a, collectionName=f"Tape {uuid.uuid4().hex[:8]}")
+    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+    body = (await test_client.get(album_missing_path(album_id), cookies=cookies)).json()
+    assert body["missing"] is None
+    assert body["error"] is False
+    assert itunes.calls == 0
+
+
+async def test_missing_tracks_of_another_users_private_album_is_404(
+    test_client, listener, other_listener, songs, itunes
+):
+    cookies = await login(test_client, listener)
+    album_id = await _store_album(
+        test_client, cookies, songs, _provider_id(), [(1, "One")]
+    )
+    other = await login(test_client, other_listener)
+    resp = await test_client.get(album_missing_path(album_id), cookies=other)
+    assert resp.status_code == 404
+    assert itunes.calls == 0

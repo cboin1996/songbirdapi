@@ -21,6 +21,7 @@ dependencies = [
     "asyncpg",
     "PyJWT",
     "bcrypt",
+    "requests",
     "songbirdcore>=0.1.14",
     "python-multipart",
     "Pillow",

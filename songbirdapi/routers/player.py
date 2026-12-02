@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, Path
+from fastapi import APIRouter, Depends, HTTPException, Path, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -92,6 +92,15 @@ class QueueInsertBody(BaseModel):
     source: QueueSource | None = None
 
 
+class QueueBulkBody(BaseModel):
+    song_ids: list[str] = Field(min_length=1, max_length=2000)
+    position: Literal["next", "last"]
+    source: QueueSource | None = None
+    # Per-song sources (the bulk toolbar's songs each link to themselves); a
+    # song missing here takes `source`.
+    sources: dict[str, QueueSource] = Field(default_factory=dict, max_length=2000)
+
+
 class QueueReorderBody(BaseModel):
     from_position: int
     to_position: int
@@ -110,6 +119,27 @@ async def queue_insert(
         body.position,
         body.source.model_dump() if body.source else None,
     )
+    return _serialize(state)
+
+
+@router.post("/queue/bulk", response_model=PlayerState)
+async def queue_bulk_insert(
+    body: QueueBulkBody,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Play next / play last for many songs in one request, so none are lost."""
+    try:
+        state = await crud.queue_bulk_insert(
+            db,
+            current_user.id,
+            body.song_ids,
+            body.position,
+            body.source.model_dump() if body.source else None,
+            {k: v.model_dump() for k, v in body.sources.items()},
+        )
+    except crud.QueueFull:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="queue full")
     return _serialize(state)
 
 

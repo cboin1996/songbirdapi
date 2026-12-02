@@ -1061,6 +1061,107 @@ async def queue_insert(
     return state
 
 
+QUEUE_MAX = 2000
+
+
+class QueueFull(Exception):
+    pass
+
+
+def _remove_from_queue(state: UserPlayerState, index: int) -> None:
+    """Take queue[index] out, keeping the current song, shuffle order and manual list right."""
+    queue = list(state.queue)
+    song_id = queue.pop(index)
+    state.queue = queue
+    if state.shuffle and state.shuffle_order is not None:
+        order = list(state.shuffle_order)
+        removed_pos = order.index(index) if index in order else None
+        order = [i - 1 if i > index else i for i in order if i != index]
+        state.shuffle_order = order
+        if removed_pos is not None and removed_pos < (state.shuffle_position or 0):
+            state.shuffle_position = max(0, (state.shuffle_position or 0) - 1)
+    if index < state.queue_index:
+        state.queue_index -= 1
+    manual = list(state.manual_next or [])
+    if song_id in manual:
+        manual.remove(song_id)
+        state.manual_next = manual
+
+
+async def queue_bulk_insert(
+    db: AsyncSession,
+    user_id: str,
+    song_ids: list[str],
+    position: str,
+    source: dict | None = None,
+    sources: dict[str, dict] | None = None,
+) -> UserPlayerState:
+    """Queue many songs at once, "next" or "last", in one locked transaction.
+
+    "next" puts them, in order, after the current song and any earlier "play
+    next" songs (and right after the current shuffle position); "last" appends
+    them to the queue and the end of the shuffle order. A song already queued
+    moves; the song playing now is never moved. Matches the web player.
+    """
+    state = (
+        await db.execute(
+            select(UserPlayerState)
+            .where(UserPlayerState.user_id == user_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if state is None:
+        state = UserPlayerState(
+            user_id=user_id, queue=[], queue_index=0, manual_next=[], queue_sources={}
+        )
+        db.add(state)
+
+    queue = list(state.queue or [])
+    current = (
+        queue[state.queue_index] if 0 <= (state.queue_index or 0) < len(queue) else None
+    )
+    ids = [i for i in dict.fromkeys(song_ids) if i != current]
+    for song_id in ids:
+        if song_id in state.queue:
+            _remove_from_queue(state, state.queue.index(song_id))
+    queue = list(state.queue)
+    if len(queue) + len(ids) > QUEUE_MAX:
+        await db.rollback()
+        raise QueueFull()
+
+    shuffled = state.shuffle and state.shuffle_order is not None
+    order = list(state.shuffle_order or [])
+    if position == "last":
+        for song_id in ids:
+            queue.append(song_id)
+            if shuffled:
+                order.append(len(queue) - 1)
+    else:
+        manual = list(state.manual_next or [])
+        insert_at = min(max(state.queue_index, -1) + 1 + len(manual), len(queue))
+        for k, song_id in enumerate(ids):
+            at = insert_at + k
+            queue.insert(at, song_id)
+            if shuffled:
+                order = [i + 1 if i >= at else i for i in order]
+                order.insert((state.shuffle_position or 0) + 1 + k, at)
+        state.manual_next = manual + ids
+    state.queue = queue
+    if shuffled:
+        state.shuffle_order = order
+    if source or sources:
+        merged = dict(state.queue_sources or {})
+        for song_id in ids:
+            chosen = (sources or {}).get(song_id) or source
+            if chosen:
+                merged[song_id] = chosen
+        state.queue_sources = merged
+    state.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(state)
+    return state
+
+
 async def queue_remove(
     db: AsyncSession,
     user_id: str,

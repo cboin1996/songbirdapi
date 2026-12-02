@@ -96,6 +96,7 @@ def properties_path(song_id: str) -> str:
 PLAYER_STATE = f"{V1}/player/state"
 PLAYER_QUEUE = f"{V1}/player/queue"
 PLAYER_QUEUE_REORDER = f"{V1}/player/queue/reorder"
+PLAYER_QUEUE_BULK = f"{V1}/player/queue/bulk"
 
 
 def player_queue_song_path(song_id: str) -> str:

@@ -176,6 +176,23 @@ def share_download_path(token: str) -> str:
     return f"{V1}/share/{token}/download"
 
 
+def share_album_path(album_id: str) -> str:
+    return f"{V1}/share/albums/{album_id}"
+
+
+def share_playlist_path(playlist_id: str) -> str:
+    return f"{V1}/share/playlists/{playlist_id}"
+
+
+def share_song_download_path(token: str, song_id: str) -> str:
+    """One song through a collection link."""
+    return f"{V1}/share/{token}/songs/{song_id}/download"
+
+
+def share_song_artwork_path(token: str, song_id: str, size: str = "thumb") -> str:
+    return f"{V1}/share/{token}/songs/{song_id}/artwork/{size}"
+
+
 # Settings
 SETTINGS = f"{V1}/settings"
 

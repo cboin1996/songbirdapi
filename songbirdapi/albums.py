@@ -288,23 +288,27 @@ async def catalog_lists(
     for album_id in album_ids:
         on_album = [(s, had) for s, had in rows if s.album_id == album_id]
         library = sorted((s for s, had in on_album if had), key=_track_key)
-        public = sorted(
-            (s for s, had in on_album if not had and _root(s) not in had_roots),
-            key=lambda s: (s.created_at, s.uuid),
-        )
-        kept: dict[tuple, Song] = {}
-        for s in public:
-            p = s.properties or {}
-            key = (
-                _int(p.get("discNumber"), 1),
-                _int(p.get("trackNumber"), 0),
-                clean(p.get("trackName")).lower(),
-            )
-            kept.setdefault(key, s)
+        public = [s for s, had in on_album if not had and _root(s) not in had_roots]
         lists[album_id] = [(s, True) for s in library] + [
-            (s, False) for s in sorted(kept.values(), key=_track_key)
+            (s, False) for s in _collapse(public)
         ]
     return lists
+
+
+def _collapse(public: list[Song]) -> list[Song]:
+    """One song per (disc, track, lower-cased name), the oldest, in track order."""
+    kept: dict[tuple, Song] = {}
+    for s in sorted(public, key=lambda s: (s.created_at, s.uuid)):
+        kept.setdefault(_number_and_name(s.properties or {}), s)
+    return sorted(kept.values(), key=_track_key)
+
+
+async def public_songs(db: AsyncSession, album_id: str) -> list[Song]:
+    """What an album share link holds: every public song on it, duplicates collapsed."""
+    rows = await db.execute(
+        select(Song).where(Song.album_id == album_id, Song.owner_id.is_(None))
+    )
+    return _collapse(list(rows.scalars().all()))
 
 
 async def add_to_library(db: AsyncSession, user_id: str, album_id: str) -> int:
@@ -357,3 +361,9 @@ async def set_track_count(db: AsyncSession, album: Album, count: int | None) -> 
     if count and album.track_count != count:
         album.track_count = count
         await db.commit()
+
+
+async def get_album(db: AsyncSession, album_id: str) -> Album | None:
+    return (
+        await db.execute(select(Album).where(Album.id == album_id))
+    ).scalar_one_or_none()

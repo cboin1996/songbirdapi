@@ -4,6 +4,7 @@ from typing import Optional
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     Boolean,
     DateTime,
     Enum as SAEnum,
@@ -241,11 +242,19 @@ class SongDownload(Base):
 
 
 class SongShareToken(Base):
+    """A share link to exactly one of: a song, an album or a playlist."""
+
     __tablename__ = "song_share_tokens"
 
     token: Mapped[str] = mapped_column(Text, primary_key=True)
-    song_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("songs.uuid", ondelete="CASCADE"), nullable=False
+    song_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("songs.uuid", ondelete="CASCADE"), nullable=True
+    )
+    album_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("albums.id", ondelete="CASCADE"), nullable=True
+    )
+    playlist_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("playlists.id", ondelete="CASCADE"), nullable=True
     )
     created_by: Mapped[str] = mapped_column(
         Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
@@ -255,6 +264,13 @@ class SongShareToken(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "num_nonnulls(song_id, album_id, playlist_id) = 1",
+            name="ck_share_one_target",
+        ),
     )
 
 

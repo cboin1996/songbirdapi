@@ -5,6 +5,7 @@ are about the database, not the file) and read back through the library.
 """
 
 import asyncio
+from datetime import datetime, timezone
 import os
 import uuid
 
@@ -97,6 +98,8 @@ async def songs(listener):
                 url=f"https://example.com/{suffix}",
                 file_path=path,
                 owner_id=listener.id,
+                # Explicit, so "the oldest" duplicate is the one made first.
+                created_at=datetime.now(timezone.utc),
             )
             await crud.insert_song(db, song)
             await crud.add_to_library(db, listener.id, song.uuid)

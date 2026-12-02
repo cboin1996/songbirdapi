@@ -10,10 +10,11 @@ from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import crud
+from .. import albums, crud
 from ..database import session_scope
 from ..dependencies import get_current_user, get_db
-from ..models import User
+from ..filenames import content_disposition, song_filename
+from ..models import Song, SongShareToken, User
 
 router = APIRouter(prefix="/share", tags=["share"])
 
@@ -23,12 +24,25 @@ class ShareTokenResponse(BaseModel):
     expires_at: str
 
 
-class ShareInfoResponse(BaseModel):
-    token: str
-    expires_at: str
+class SharedSong(BaseModel):
     song_id: str
     properties: dict | None
     artwork_updated_at: int | None = None
+
+
+class ShareInfoResponse(BaseModel):
+    token: str
+    expires_at: str
+    kind: Literal["song", "album", "playlist"] = "song"
+    # A song link: the song, as before.
+    song_id: str | None = None
+    properties: dict | None = None
+    artwork_updated_at: int | None = None
+    # An album or playlist link: its name (and an album's artist), and its
+    # public songs as they are now.
+    name: str | None = None
+    artist: str | None = None
+    songs: list[SharedSong] | None = None
 
 
 @router.post("/songs/{song_id}", response_model=ShareTokenResponse)
@@ -46,6 +60,50 @@ async def create_share_link(
     )
 
 
+@router.post("/albums/{album_id}", response_model=ShareTokenResponse)
+async def create_album_share_link(
+    album_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Anyone who can see the album may share it; the link holds its public songs."""
+    album = await albums.visible_album(db, current_user.id, album_id)
+    if album is None:
+        raise HTTPException(status_code=404, detail="Album not found")
+    entry = await crud.create_share_token(
+        db,
+        None,
+        current_user.id,
+        ttl_days=crud.COLLECTION_SHARE_DAYS,
+        album_id=album.id,
+    )
+    return ShareTokenResponse(
+        token=entry.token, expires_at=entry.expires_at.isoformat()
+    )
+
+
+@router.post("/playlists/{playlist_id}", response_model=ShareTokenResponse)
+async def create_playlist_share_link(
+    playlist_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Only the playlist's owner may share it."""
+    playlist = await crud.get_playlist(db, playlist_id)
+    if playlist is None or playlist.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Playlist not found")
+    entry = await crud.create_share_token(
+        db,
+        None,
+        current_user.id,
+        ttl_days=crud.COLLECTION_SHARE_DAYS,
+        playlist_id=playlist.id,
+    )
+    return ShareTokenResponse(
+        token=entry.token, expires_at=entry.expires_at.isoformat()
+    )
+
+
 def _validate_token(entry, token: str):
     if not entry:
         raise HTTPException(status_code=404, detail="Share link not found or expired")
@@ -53,10 +111,77 @@ def _validate_token(entry, token: str):
         raise HTTPException(status_code=410, detail="Share link has expired")
 
 
-@router.get("/{token}/info", response_model=ShareInfoResponse)
-async def get_share_info(token: str, db: AsyncSession = Depends(get_db)):
+async def _valid_entry(db: AsyncSession, token: str) -> SongShareToken:
     entry = await crud.get_share_token(db, token)
     _validate_token(entry, token)
+    return entry
+
+
+async def _collection(db: AsyncSession, entry: SongShareToken):
+    """(name, artist, public songs now) of a collection link; 410 when none are left."""
+    if entry.album_id:
+        album = await albums.get_album(db, entry.album_id)
+        name, artist = (album.name, album.artist) if album else ("", "")
+        songs = await albums.public_songs(db, entry.album_id) if album else []
+    else:
+        playlist = await crud.get_playlist(db, entry.playlist_id)
+        name, artist = (playlist.name, None) if playlist else ("", None)
+        songs = (
+            [
+                s
+                for s in await crud.get_playlist_songs(db, entry.playlist_id)
+                if s.owner_id is None
+            ]
+            if playlist
+            else []
+        )
+    if not songs:
+        raise HTTPException(status_code=410, detail="Nothing left to share")
+    return name, artist, songs
+
+
+async def _song_link_song(db: AsyncSession, token: str) -> Song:
+    """The song of a song link. A collection link gets 404 here."""
+    entry = await _valid_entry(db, token)
+    song = await crud.get_song(db, entry.song_id) if entry.song_id else None
+    if not song:
+        raise HTTPException(status_code=404, detail="Song not found")
+    return song
+
+
+async def _collection_song(db: AsyncSession, token: str, song_id: str) -> Song:
+    """A song through a collection link: 404 unless it is in the link's set now.
+    A song link gets 404 here."""
+    entry = await _valid_entry(db, token)
+    if entry.song_id:
+        raise HTTPException(status_code=404, detail="Song not found")
+    _, _, songs = await _collection(db, entry)
+    for song in songs:
+        if song.uuid == song_id:
+            return song
+    raise HTTPException(status_code=404, detail="Song not found")
+
+
+@router.get("/{token}/info", response_model=ShareInfoResponse)
+async def get_share_info(token: str, db: AsyncSession = Depends(get_db)):
+    entry = await _valid_entry(db, token)
+    if entry.song_id is None:
+        name, artist, songs = await _collection(db, entry)
+        return ShareInfoResponse(
+            token=token,
+            expires_at=entry.expires_at.isoformat(),
+            kind="album" if entry.album_id else "playlist",
+            name=name,
+            artist=artist,
+            songs=[
+                SharedSong(
+                    song_id=s.uuid,
+                    properties=s.properties,
+                    artwork_updated_at=s.artwork_updated_at,
+                )
+                for s in songs
+            ],
+        )
     song = await crud.get_song(db, entry.song_id)
     if not song:
         raise HTTPException(status_code=404, detail="Song not found")
@@ -69,14 +194,15 @@ async def get_share_info(token: str, db: AsyncSession = Depends(get_db)):
     )
 
 
-async def _serve_share_artwork(token: str, size: str, headers: dict | None = None):
+async def _serve_share_artwork(
+    token: str, size: str, headers: dict | None = None, song_id: str | None = None
+):
     # Release session before serving the file — see get_download.
     async with session_scope() as db:
-        entry = await crud.get_share_token(db, token)
-        _validate_token(entry, token)
-        song = await crud.get_song(db, entry.song_id)
-        if not song:
-            raise HTTPException(status_code=404, detail="Song not found")
+        if song_id is None:
+            song = await _song_link_song(db, token)
+        else:
+            song = await _collection_song(db, token, song_id)
         path = (
             song.artwork_thumb
             if size == "thumb"
@@ -114,24 +240,49 @@ async def get_share_artwork_versioned(
     )
 
 
+@router.get("/{token}/songs/{song_id}/artwork/{size}")
+async def get_collection_song_artwork(
+    token: str, song_id: str, size: Literal["thumb", "full"] = "full"
+):
+    return await _serve_share_artwork(token, size, song_id=song_id)
+
+
+@router.get("/{token}/songs/{song_id}/artwork/{size}/{version}")
+async def get_collection_song_artwork_versioned(
+    token: str, song_id: str, size: Literal["thumb", "full"], version: int
+):
+    return await _serve_share_artwork(
+        token,
+        size,
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
+        song_id=song_id,
+    )
+
+
 @router.get("/{token}/download")
 async def download_shared(token: str, request: Request):
     # Release session before streaming — see get_download.
     async with session_scope() as db:
-        entry = await crud.get_share_token(db, token)
-        _validate_token(entry, token)
-        song = await crud.get_song(db, entry.song_id)
-        if not song or not os.path.exists(song.file_path):
-            raise HTTPException(status_code=404, detail="Song not found")
-        file_path = song.file_path
-        properties = song.properties or {}
+        song = await _song_link_song(db, token)
+        file_path, properties = song.file_path, song.properties
+    return _serve_file(file_path, properties, request)
 
+
+@router.get("/{token}/songs/{song_id}/download")
+async def download_collection_song(token: str, song_id: str, request: Request):
+    """One song of an album or playlist link."""
+    async with session_scope() as db:
+        song = await _collection_song(db, token, song_id)
+        file_path, properties = song.file_path, song.properties
+    return _serve_file(file_path, properties, request)
+
+
+def _serve_file(file_path: str, properties: dict | None, request: Request):
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Song not found")
     file_size = os.path.getsize(file_path)
     media_type = mimetypes.guess_type(file_path)[0] or "audio/mpeg"
-    track_name = properties.get("trackName", "song")
-    artist_name = properties.get("artistName", "")
-    filename = f"{track_name} - {artist_name}.mp3".replace("/", "-")
-    disposition = f'attachment; filename="{filename}"'
+    disposition = content_disposition(song_filename(properties, file_path))
     range_header = request.headers.get("range")
 
     if not range_header:

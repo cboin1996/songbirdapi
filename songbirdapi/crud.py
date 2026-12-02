@@ -956,13 +956,28 @@ async def list_user_drafts(db: AsyncSession, user_id: str) -> list[dict]:
 # --- share tokens ---
 
 
+SONG_SHARE_DAYS = 7
+COLLECTION_SHARE_DAYS = 1
+
+
 async def create_share_token(
-    db: AsyncSession, song_id: str, user_id: str, ttl_days: int = 7
+    db: AsyncSession,
+    song_id: str | None,
+    user_id: str,
+    ttl_days: int = SONG_SHARE_DAYS,
+    album_id: str | None = None,
+    playlist_id: str | None = None,
 ) -> SongShareToken:
+    """A link to exactly one of a song, an album or a playlist."""
     token = str(_uuid.uuid4())
     expires_at = datetime.now(timezone.utc) + timedelta(days=ttl_days)
     entry = SongShareToken(
-        token=token, song_id=song_id, created_by=user_id, expires_at=expires_at
+        token=token,
+        song_id=song_id,
+        album_id=album_id,
+        playlist_id=playlist_id,
+        created_by=user_id,
+        expires_at=expires_at,
     )
     db.add(entry)
     await db.commit()

@@ -401,3 +401,144 @@ async def test_song_and_collection_routes_reject_each_others_links(
     assert (
         await test_client.get(share_song_download_path(song, a.uuid))
     ).status_code == 404
+
+
+# --- the zip -----------------------------------------------------------------------------
+
+
+async def _zip_entries(resp) -> dict[str, bytes]:
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as z:
+        infos = z.infolist()
+        assert all(i.compress_type == zipfile.ZIP_STORED for i in infos)
+        return {i.filename: z.read(i) for i in infos}
+
+
+async def test_the_zip_names_entries_safely_with_real_extensions(
+    test_client, owner, songs
+):
+    from songbirdapi.routes import share_zip_path
+
+    cookies = await login(test_client, owner)
+    evil, same_a, same_b, mp3 = (
+        await songs(".m4a"),
+        await songs(".m4a"),
+        await songs(".m4a"),
+        await songs(".mp3"),
+    )
+    await tag(test_client, cookies, evil, trackName="../evil", artistName="x/y")
+    await tag(test_client, cookies, same_a, trackName="Same", artistName="Band")
+    await tag(test_client, cookies, same_b, trackName="Same", artistName="Band")
+    await tag(test_client, cookies, mp3, trackName="A" * 300, artistName="Band")
+    for s in (evil, same_a, same_b, mp3):
+        await publish(s.uuid)
+    pid = await make_playlist(
+        test_client, cookies, [evil.uuid, same_a.uuid, same_b.uuid, mp3.uuid]
+    )
+    token = (await share(test_client, cookies, share_playlist_path(pid)))["token"]
+
+    signed_out(test_client)
+    resp = await test_client.get(share_zip_path(token))
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"] == "application/zip"
+    assert 'filename="Mix.zip"' in resp.headers["content-disposition"]
+    entries = await _zip_entries(resp)
+    names = list(entries)
+    assert names[:3] == [
+        "01 - .-evil - x-y.m4a",
+        "02 - Same - Band.m4a",
+        "03 - Same - Band.m4a",  # the track number keeps same-name tracks apart
+    ]
+    assert names[3].startswith("04 - AAAA") and names[3].endswith(".mp3")
+    assert len(names[3]) == 120
+    assert entries["02 - Same - Band.m4a"].startswith(b"audio-")
+
+
+def test_entry_names_are_capped_and_never_collide():
+    from songbirdapi.share_zip import entry_names
+
+    long = {"trackName": "B" * 300, "artistName": "Band"}
+    names = entry_names([(long, "/a.m4a"), (long, "/b.M4A"), ({}, "/c")])
+    assert [len(n) for n in names[:2]] == [120, 120]
+    assert len(set(n.lower() for n in names)) == 3
+    assert names[1].endswith(".m4a")
+    assert names[2] == "03 - song.mp3"
+
+
+async def test_a_vanished_file_is_skipped(test_client, owner, songs):
+    from songbirdapi.routes import share_zip_path
+
+    cookies = await login(test_client, owner)
+    a, gone = await songs(), await songs()
+    await tag(test_client, cookies, a, trackName="Here")
+    await tag(test_client, cookies, gone, trackName="Gone", trackNumber=2)
+    for s in (a, gone):
+        await publish(s.uuid)
+    pid = await make_playlist(test_client, cookies, [a.uuid, gone.uuid])
+    token = (await share(test_client, cookies, share_playlist_path(pid)))["token"]
+    os.remove(gone.file_path)
+
+    signed_out(test_client)
+    resp = await test_client.get(share_zip_path(token))
+    assert resp.status_code == 200
+    assert list(await _zip_entries(resp)) == ["01 - Here - Artist.m4a"]
+
+
+async def test_over_2_gb_is_refused_with_413(test_client, owner, songs):
+    from songbirdapi.routes import share_zip_check_path, share_zip_path
+
+    cookies = await login(test_client, owner)
+    big = await songs()
+    with open(big.file_path, "r+b") as f:
+        f.truncate(2 * 1024**3 + 1)  # sparse: no real disk used
+    await tag(test_client, cookies, big, trackName="Huge")
+    await publish(big.uuid)
+    pid = await make_playlist(test_client, cookies, [big.uuid])
+    token = (await share(test_client, cookies, share_playlist_path(pid)))["token"]
+
+    signed_out(test_client)
+    assert (await test_client.get(share_zip_path(token))).status_code == 413
+    assert (await test_client.get(share_zip_check_path(token))).status_code == 413
+
+
+async def test_a_fourth_zip_at_once_gets_429(test_client, owner, songs):
+    from songbirdapi import share_zip
+    from songbirdapi.routes import share_zip_check_path, share_zip_path
+
+    cookies = await login(test_client, owner)
+    a = await songs()
+    await tag(test_client, cookies, a, trackName="A")
+    await publish(a.uuid)
+    pid = await make_playlist(test_client, cookies, [a.uuid])
+    token = (await share(test_client, cookies, share_playlist_path(pid)))["token"]
+    signed_out(test_client)
+    assert (await test_client.get(share_zip_check_path(token))).status_code == 204
+
+    held = [share_zip.try_acquire() for _ in range(3)]
+    try:
+        assert all(held)
+        resp = await test_client.get(share_zip_path(token))
+        assert resp.status_code == 429
+        assert resp.json()["detail"] == "busy, try again in a minute"
+        assert (await test_client.get(share_zip_check_path(token))).status_code == 429
+    finally:
+        for ok in held:
+            if ok:
+                share_zip.release()
+    # A finished zip gives its slot back.
+    assert (await test_client.get(share_zip_path(token))).status_code == 200
+    assert (await test_client.get(share_zip_path(token))).status_code == 200
+    assert share_zip.in_use() == 0
+
+
+async def test_a_song_link_has_no_zip(test_client, owner, songs):
+    from songbirdapi.routes import share_zip_path
+
+    cookies = await login(test_client, owner)
+    a = await songs()
+    await tag(test_client, cookies, a, trackName="A")
+    token = (await share(test_client, cookies, share_song_path(a.uuid)))["token"]
+    signed_out(test_client)
+    assert (await test_client.get(share_zip_path(token))).status_code == 404

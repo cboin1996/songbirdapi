@@ -1,22 +1,31 @@
+import logging
 import mimetypes
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import AsyncGenerator, Literal
 
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
+from starlette.concurrency import iterate_in_threadpool
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import albums, crud
+from .. import albums, crud, share_zip
 from ..database import session_scope
 from ..dependencies import get_current_user, get_db
 from ..filenames import content_disposition, song_filename
 from ..models import Song, SongShareToken, User
 
 router = APIRouter(prefix="/share", tags=["share"])
+logger = logging.getLogger("uvicorn.error")
 
 
 class ShareTokenResponse(BaseModel):
@@ -275,6 +284,72 @@ async def download_collection_song(token: str, song_id: str, request: Request):
         song = await _collection_song(db, token, song_id)
         file_path, properties = song.file_path, song.properties
     return _serve_file(file_path, properties, request)
+
+
+BUSY = "busy, try again in a minute"
+TOO_LARGE = "too large, download per song"
+
+
+async def _zip_plan(token: str):
+    """(name, entries) for a collection link, in a short session released before
+    any streaming. 404 for a song link, 410 when nothing is left, 413 when the
+    files on disk add up to more than the limit."""
+    async with session_scope() as db:
+        entry = await _valid_entry(db, token)
+        if entry.song_id:
+            raise HTTPException(status_code=404, detail="Not a collection link")
+        name, _, songs = await _collection(db, entry)
+        rows = [(s.properties, s.file_path) for s in songs]
+    entries = share_zip.plan(rows)
+    if sum(e.size for e in entries) > share_zip.MAX_BYTES:
+        raise HTTPException(status_code=413, detail=TOO_LARGE)
+    return name, entries
+
+
+@router.get("/{token}/zip/check", status_code=204)
+async def check_collection_zip(token: str):
+    """Would a zip start now? 204, or 413 too large, or 429 busy. The page asks
+    first, so it can say why instead of opening an error."""
+    await _zip_plan(token)
+    if not share_zip.has_slot():
+        raise HTTPException(status_code=429, detail=BUSY)
+    return Response(status_code=204)
+
+
+@router.get("/{token}/zip")
+async def download_collection_zip(token: str):
+    """Every song of an album or playlist link, as one zip streamed as it is built."""
+    name, entries = await _zip_plan(token)
+    if not share_zip.try_acquire():
+        raise HTTPException(status_code=429, detail=BUSY)
+    stats = {"bytes": 0}
+    started = time.monotonic()
+
+    async def body():
+        # The slot is given back however the stream ends: done, failed, or the
+        # visitor cancelling (the generator is closed with CancelledError).
+        try:
+            async for chunk in iterate_in_threadpool(share_zip.stream(entries, stats)):
+                yield chunk
+        finally:
+            share_zip.release()
+            logger.info(
+                "share zip %s: %d bytes in %.1fs",
+                token[:8],
+                stats["bytes"],
+                time.monotonic() - started,
+            )
+
+    filename = f"{(name or 'songs')}.zip"
+    return StreamingResponse(
+        body(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": content_disposition(
+                share_zip.safe_name(filename[:-4])[:116] + ".zip"
+            )
+        },
+    )
 
 
 def _serve_file(file_path: str, properties: dict | None, request: Request):

@@ -193,6 +193,16 @@ def share_song_artwork_path(token: str, song_id: str, size: str = "thumb") -> st
     return f"{V1}/share/{token}/songs/{song_id}/artwork/{size}"
 
 
+def share_zip_path(token: str) -> str:
+    """The whole collection as one zip."""
+    return f"{V1}/share/{token}/zip"
+
+
+def share_zip_check_path(token: str) -> str:
+    """Whether a zip would start now: 204, 413 too large, 429 busy."""
+    return f"{V1}/share/{token}/zip/check"
+
+
 # Settings
 SETTINGS = f"{V1}/settings"
 

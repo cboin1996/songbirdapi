@@ -1,3 +1,4 @@
+import html
 import logging
 import mimetypes
 import os
@@ -5,10 +6,12 @@ import re
 import time
 from datetime import datetime, timezone
 from typing import AsyncGenerator, Literal
+from urllib.parse import quote
 
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import (
+    HTMLResponse,
     FileResponse,
     RedirectResponse,
     Response,
@@ -405,12 +408,35 @@ async def check_collection_zip(token: str):
     return Response(status_code=204)
 
 
+_REFUSALS = {429: "busy", 413: "too-large"}
+
+
+def _back_to_page(token: str, error: HTTPException) -> HTMLResponse:
+    """A browser that followed the zip link sees the share page, with why, not
+    raw JSON. A meta refresh, not a redirect: the web's proxy follows those."""
+    target = html.escape(
+        f"/share/{quote(token, safe='')}?zip={_REFUSALS[error.status_code]}"
+    )
+    return HTMLResponse(
+        f'<!doctype html><meta http-equiv="refresh" content="0;url={target}">'
+        f'<a href="{target}">{html.escape(error.detail)}</a>',
+        status_code=error.status_code,
+    )
+
+
 @router.get("/{token}/zip")
-async def download_collection_zip(token: str):
+async def download_collection_zip(token: str, request: Request):
     """Every song of an album or playlist link, as one zip streamed as it is built."""
-    name, entries = await _zip_plan(token)
-    if not share_zip.try_acquire():
-        raise HTTPException(status_code=429, detail=BUSY)
+    try:
+        name, entries = await _zip_plan(token)
+        if not share_zip.try_acquire():
+            raise HTTPException(status_code=429, detail=BUSY)
+    except HTTPException as error:
+        if error.status_code in _REFUSALS and "text/html" in request.headers.get(
+            "accept", ""
+        ):
+            return _back_to_page(token, error)
+        raise
     stats = {"bytes": 0}
     started = time.monotonic()
 

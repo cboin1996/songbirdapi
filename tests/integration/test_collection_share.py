@@ -535,6 +535,13 @@ async def test_a_fourth_zip_at_once_gets_429(test_client, owner, songs):
         assert resp.status_code == 429
         assert resp.json()["detail"] == "busy, try again in a minute"
         assert (await test_client.get(share_zip_check_path(token))).status_code == 429
+        # A browser that followed the link is sent back to the page, with why.
+        page = await test_client.get(
+            share_zip_path(token), headers={"accept": "text/html,*/*"}
+        )
+        assert page.status_code == 429
+        assert page.headers["content-type"].startswith("text/html")
+        assert f'content="0;url=/share/{token}?zip=busy"' in page.text
     finally:
         for ok in held:
             if ok:

@@ -32,10 +32,10 @@ def song_filename(properties: dict | None, file_path: str) -> str:
 
 def content_disposition(filename: str) -> str:
     """An attachment header any client reads: an ASCII name plus the UTF-8 one."""
-    ascii_name = (
-        unicodedata.normalize("NFKD", filename).encode("ascii", "ignore").decode()
-        or "song"
-    )
+    folded = unicodedata.normalize("NFKD", filename).encode("ascii", "ignore").decode()
+    # Folding can make reserved characters (a fullwidth quote becomes '"'), so
+    # the result is cleaned again before it goes inside the quotes.
+    ascii_name = safe_name(folded.replace(";", "-").replace("=", "-"))
     return (
         f'attachment; filename="{ascii_name}"; '
         f"filename*=UTF-8''{quote(filename, safe='')}"

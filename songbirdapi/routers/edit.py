@@ -12,7 +12,7 @@ from songbirdcore.models.itunes_api import ItunesApiSongModel
 from .. import database
 from ..dependencies import get_current_user, get_db, load_settings
 from ..models import EditJobStatus, Role, Song, User
-from .. import crud
+from .. import albums, crud
 from ..artwork import copy_artwork
 from ..editor import apply_edits, _is_lossless_eligible
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -190,6 +190,7 @@ async def _run_edit_job(
                     owner_id=user_id,
                 )
                 db.add(new_song)
+                await albums.assign_album(db, new_song)
                 await db.commit()
 
                 # Remove source from library — it becomes the hidden "last save"

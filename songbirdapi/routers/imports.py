@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from songbirdcore import itunes
 
-from .. import crud, database
+from .. import albums, crud, database
 from ..crud import _is_publish_eligible
 from ..dependencies import get_current_user, get_db, load_settings
 from ..models import EditJobStatus, ImportJob, Role, Song, User
@@ -138,6 +138,7 @@ async def _run_import(
                     source=source,
                 )
                 db.add(song)
+                await albums.assign_album(db, song)
                 await db.commit()
                 await crud.add_to_library(db, user_id, song_uuid)
                 if artwork_bytes:

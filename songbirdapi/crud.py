@@ -7,6 +7,7 @@ from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import (
+    Album,
     AudioFormat,
     AuthSession,
     EditJob,
@@ -27,6 +28,7 @@ from .models import (
     UserSettings,
     UserSong,
 )
+from . import albums
 from .sessions import RevokeReason
 
 
@@ -42,6 +44,7 @@ async def get_songs_by_url(db: AsyncSession, url: str) -> list[Song]:
 
 async def insert_song(db: AsyncSession, song: Song) -> Song:
     db.add(song)
+    await albums.assign_album(db, song)
     await db.commit()
     await db.refresh(song)
     return song
@@ -92,7 +95,9 @@ async def update_song_properties(
     # one stays: it is the moment a shared song stopped being open to everyone.
     if mark_tagged and song.tagged_at is None:
         song.tagged_at = datetime.now(timezone.utc)
+    left = await albums.assign_album(db, song)
     await db.commit()
+    await albums.prune_album(db, left)
     await db.refresh(song)
     return song
 
@@ -356,10 +361,22 @@ async def delete_user(db: AsyncSession, user_id: str) -> bool:
 # --- library ---
 
 
+def album_summary(album: Album | None) -> dict | None:
+    if album is None:
+        return None
+    return {
+        "id": album.id,
+        "name": album.name,
+        "artist": album.artist,
+        "track_count": album.track_count,
+    }
+
+
 async def list_library_with_songs(db: AsyncSession, user_id: str) -> list[dict]:
     result = await db.execute(
-        select(Song, UserSong)
+        select(Song, UserSong, Album)
         .join(UserSong, Song.uuid == UserSong.song_id)
+        .outerjoin(Album, Album.id == Song.album_id)
         .where(UserSong.user_id == user_id)
         .order_by(UserSong.added_at.desc())
     )
@@ -374,13 +391,15 @@ async def list_library_with_songs(db: AsyncSession, user_id: str) -> list[dict]:
             "parent_song_id": song.parent_song_id,
             "root_song_id": song.root_song_id,
             "owner_id": song.owner_id,
+            "album_id": song.album_id,
+            "album": album_summary(album),
             "added_at": entry.added_at.isoformat(),
             "last_position": entry.last_position,
             "last_played_at": (
                 entry.last_played_at.isoformat() if entry.last_played_at else None
             ),
         }
-        for song, entry in rows
+        for song, entry, album in rows
     ]
 
 
@@ -459,9 +478,11 @@ async def delete_song(db: AsyncSession, song_id: str) -> None:
     song = await get_song(db, song_id)
     if not song:
         return
+    album_id = song.album_id
     await db.execute(delete(SongEditDraft).where(SongEditDraft.song_id == song_id))
     await db.execute(delete(Song).where(Song.uuid == song_id))
     await db.commit()
+    await albums.prune_album(db, album_id)
     if song.file_path and os.path.exists(song.file_path):
         try:
             os.remove(song.file_path)

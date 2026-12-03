@@ -304,6 +304,7 @@ async def test_upgrade_puts_existing_songs_on_albums(scratch_db):
     )
     album_count = await conn.fetchval("SELECT count(*) FROM albums")
     keys = await conn.fetch("SELECT name, artist, match_key FROM albums")
+    merges = await conn.fetchval("SELECT count(*) FROM album_merges")
     links = await conn.fetch(
         "SELECT song_id, album_id, playlist_id FROM song_share_tokens"
         " WHERE token = 'old-link'"
@@ -314,6 +315,7 @@ async def test_upgrade_puts_existing_songs_on_albums(scratch_db):
     assert _grouping(rows) == _expected(tag)
     assert {r[0] for r in rows if r[1] is None} == {"f1"}
     assert album_count == len(_expected(tag))
+    assert merges == 0
     # The migration's frozen copy of the key agrees with the app's.
     assert [k["match_key"] for k in keys] == [
         albums.match_key(k["name"], k["artist"]) for k in keys

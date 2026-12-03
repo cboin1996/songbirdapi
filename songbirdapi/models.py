@@ -244,6 +244,35 @@ class SongDownload(Base):
     )
 
 
+class AlbumMerge(Base):
+    """One album merged into another: what moved where, and who did it.
+
+    No foreign key on the albums: the merged one is gone, and the survivor may be
+    merged on later (old ids are followed through the records).
+    """
+
+    __tablename__ = "album_merges"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    merged_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    merged_name: Mapped[str] = mapped_column(Text, nullable=False)
+    merged_artist: Mapped[str] = mapped_column(Text, nullable=False)
+    merged_provider: Mapped[str | None] = mapped_column(Text, nullable=True)
+    merged_provider_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    survivor_id: Mapped[str] = mapped_column(Text, nullable=False)
+    # None for the one-off script, and when that admin is deleted.
+    merged_by: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    merged_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_album_merges_provider", "merged_provider", "merged_provider_id"),
+    )
+
+
 class SongShareToken(Base):
     """A share link to exactly one of: a song, an album or a playlist."""
 

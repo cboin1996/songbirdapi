@@ -23,6 +23,10 @@ ADMIN_USERS = f"{V1}/admin/users"
 ADMIN_IMPORTS = f"{V1}/admin/imports"
 
 
+def admin_album_merge_path(album_id: str) -> str:
+    return f"{V1}/admin/albums/{album_id}/merge"
+
+
 def admin_user_path(user_id: str) -> str:
     return f"{ADMIN_USERS}/{user_id}"
 

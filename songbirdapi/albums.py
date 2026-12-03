@@ -12,13 +12,15 @@ import math
 import re
 import unicodedata
 import uuid
+from dataclasses import dataclass
 
-from sqlalchemy import delete, exists, func, literal_column, or_, select
+from sqlalchemy import delete, exists, func, literal_column, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from . import database
 from .file_tags import write_album_tags
-from .models import Album, Song, UserSong
+from .models import Album, AlbumMerge, ErrorLog, Song, SongShareToken, UserSong
 
 ITUNES = "itunes"
 
@@ -149,7 +151,6 @@ async def _promote(
         return None
     album.provider, album.provider_id, album.track_count = ITUNES, provider_id, count
     set_names(album, name, artist)
-    await db.flush()
     return album.id
 
 
@@ -229,10 +230,8 @@ async def _join_itunes(db: AsyncSession, song: Song) -> str | None:
     name = clean(properties.get("collectionName"))
     if not name or provider_id_of(properties):
         return None
-    # Locks before the song's own row is written, the order a merge takes them.
-    with db.no_autoflush:
-        await lock_key(db, match_key(name, album_artist_of(properties)))
-        album = await _itunes_by_key(db, song)
+    await lock_key(db, match_key(name, album_artist_of(properties)))
+    album = await _itunes_by_key(db, song)
     if album is None:
         return None
     await _stamp(song, album)
@@ -267,6 +266,19 @@ async def assign_album(
     returned id after.
     """
     previous = song.album_id
+    # The song's row is written at commit, after every lock is held: a merge
+    # takes the album locks first and then writes its songs.
+    with db.no_autoflush:
+        song.album_id, chosen = await _resolve(db, song, pinned)
+    if song.owner_id is None and song.album_id and not chosen:
+        await name_from_public(db, song.album_id, [song])
+    return previous if previous != song.album_id else None
+
+
+async def _resolve(
+    db: AsyncSession, song: Song, pinned: str | None
+) -> tuple[str | None, str | None]:
+    """(the album the song goes on, the pinned one if it was used)."""
     chosen = None
     if pinned:
         chosen = (
@@ -276,13 +288,10 @@ async def assign_album(
                 .with_for_update(key_share=True)
             )
         ).scalar_one_or_none()
-    if not chosen:
-        joined = await _join_itunes(db, song)
-        chosen_by_name = joined or await find_or_create_album(db, song.properties or {})
-    song.album_id = chosen or chosen_by_name
-    if song.owner_id is None and song.album_id and not chosen:
-        await name_from_public(db, song.album_id, [song])
-    return previous if previous != song.album_id else None
+    if chosen:
+        return chosen, chosen
+    joined = await _join_itunes(db, song)
+    return joined or await find_or_create_album(db, song.properties or {}), None
 
 
 async def name_from_public(db: AsyncSession, album_id: str, joined: list[Song]) -> None:
@@ -470,6 +479,123 @@ async def prune_album(db: AsyncSession, album_id: str | None) -> None:
         )
     )
     await db.commit()
+
+
+# --- merging ------------------------------------------------------------------
+
+
+class MergeRefused(ValueError):
+    """The two are the same album."""
+
+
+class AlbumGone(LookupError):
+    """One of the two albums doesn't exist."""
+
+
+@dataclass
+class Merged:
+    survivor_id: str
+    name: str
+    artist: str
+    song_ids: list[str]
+    share_links: int
+
+
+async def merge(
+    db: AsyncSession, merged_id: str, survivor_id: str, user_id: str | None
+) -> Merged:
+    """Move everything on one album to another and delete it. Commits.
+
+    The songs' files still name the old album: call retag_files after.
+    """
+    if merged_id == survivor_id:
+        raise MergeRefused("an album can't be merged into itself")
+    both = Album.id.in_([merged_id, survivor_id])
+    keys = (await db.execute(select(Album.match_key).where(both))).scalars().all()
+    # Keys in order, then rows by id: the order assignment locks in too.
+    for key in sorted(set(keys)):
+        await lock_key(db, key)
+    rows = await db.execute(
+        select(Album).where(both).order_by(Album.id).with_for_update()
+    )
+    found = {a.id: a for a in rows.scalars().all()}
+    if len(found) != 2:
+        raise AlbumGone("album not found")
+    gone, survivor = found[merged_id], found[survivor_id]
+
+    # Every song, the editor's hidden last saves too. Read after the album is
+    # locked, so one assigned to it a moment ago is here.
+    songs = (
+        (
+            await db.execute(
+                select(Song)
+                .where(Song.album_id == gone.id)
+                .order_by(Song.uuid)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for song in songs:
+        song.properties = {**(song.properties or {}), **tags_for_album(survivor)}
+        song.album_id = survivor.id
+    # Before the delete, which would take the links with it.
+    links = await db.execute(
+        update(SongShareToken)
+        .where(SongShareToken.album_id == gone.id)
+        .values(album_id=survivor.id)
+    )
+    db.add(
+        AlbumMerge(
+            id=str(uuid.uuid4()),
+            merged_id=gone.id,
+            merged_name=gone.name,
+            merged_artist=gone.artist,
+            merged_provider=gone.provider,
+            merged_provider_id=gone.provider_id,
+            survivor_id=survivor.id,
+            merged_by=user_id,
+        )
+    )
+    await db.flush()
+    await db.execute(delete(Album).where(Album.id == gone.id))
+    await db.commit()
+    return Merged(
+        survivor.id,
+        survivor.name,
+        survivor.artist,
+        [s.uuid for s in songs],
+        links.rowcount,
+    )
+
+
+async def retag_files(song_ids: list[str]) -> list[str]:
+    """Write each song's album, as it is now, into its audio file. Returns the
+    files that couldn't be written, each also put in the error log."""
+    if not song_ids:
+        return []
+    async with database.session_scope() as db:
+        rows = await db.execute(
+            select(Song.file_path, Album.name, Album.artist)
+            .join(Album, Album.id == Song.album_id)
+            .where(Song.uuid.in_(song_ids))
+        )
+        failed = []
+        for path, name, artist in rows.all():
+            if not await asyncio.to_thread(write_album_tags, path, name, artist):
+                failed.append(path)
+        for path in failed:
+            db.add(
+                ErrorLog(
+                    id=str(uuid.uuid4()),
+                    level="error",
+                    path="albums/merge",
+                    message=f"could not write album tags to {path}",
+                )
+            )
+        await db.commit()
+        return failed
 
 
 # --- the catalog list: what album search and an opened search result show ---------

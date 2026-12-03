@@ -3,12 +3,20 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Path,
+    Query,
+    status,
+)
+from pydantic import BaseModel, Field
 from sqlalchemy import cast, or_, Date, func, select, String
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from songbirdapi import crud, security
+from songbirdapi import albums, crud, security
 from songbirdapi.models import (
     EditJob,
     EditJobStatus,
@@ -635,3 +643,37 @@ async def get_errors(
     if failed_job_count_errors > 0:
         source_counts["failed_edit_job"] = failed_job_count_errors
     return ErrorsPage(total=total, errors=entries[:limit], source_counts=source_counts)
+
+
+class MergeAlbumBody(BaseModel):
+    into: str = Field(max_length=64)
+
+
+class MergeAlbumResponse(BaseModel):
+    survivor_id: str
+    songs_moved: int
+    share_links_moved: int
+
+
+@router.post("/albums/{album_id}/merge", response_model=MergeAlbumResponse)
+async def merge_album(
+    body: MergeAlbumBody,
+    background_tasks: BackgroundTasks,
+    album_id: str = Path(..., max_length=64),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Merge this album into another: its songs and share links move there and
+    it goes. The songs' files are retagged after the answer."""
+    try:
+        merged = await albums.merge(db, album_id, body.into, current_user.id)
+    except albums.MergeRefused as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except albums.AlbumGone as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    background_tasks.add_task(albums.retag_files, merged.song_ids)
+    return MergeAlbumResponse(
+        survivor_id=merged.survivor_id,
+        songs_moved=len(merged.song_ids),
+        share_links_moved=merged.share_links,
+    )

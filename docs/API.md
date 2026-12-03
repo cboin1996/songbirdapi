@@ -170,6 +170,8 @@ Song links last 7 days; links that expired over a day ago are deleted when the n
 | `GET` | `/{album_id}/missing` | cookie | iTunes tracks no song stands for. Lookups: 5 s limit, cached 1 h (a failure 60 s), 4 at once |
 | `POST` | `/{album_id}/library` | cookie | Add the catalog songs you don't have; `{added}` |
 
+`track_count`: the iTunes album's. An album with no provider stores none; these routes report one from its listed songs' `trackCount` tags when they agree (one disc, no more songs than that, none twice), else null.
+
 ## version (`routers/version.py`)
 
 | Method | Path | Auth | Purpose |

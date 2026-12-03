@@ -1822,6 +1822,30 @@ async def test_an_import_with_no_itunes_id_joins_the_itunes_album(
         await cleanup(job["song_id"])
 
 
+async def test_the_rekey_script_mends_keys_an_older_api_left_empty(
+    test_client, listener, songs
+):
+    from songbirdapi import database
+    from songbirdapi.scripts.rekey_albums import rekey
+
+    cookies = await login(test_client, listener)
+    a = await songs()
+    name = f"Rekey {uuid.uuid4().hex[:8]}"
+    await tag(test_client, cookies, a, collectionName=name, artistName="Band")
+    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+    async with _TestingSession() as db:
+        (await db.get(Album, album_id)).match_key = ""
+        await db.commit()
+    database.init_engine(SongbirdServerConfig().postgres_dsn)  # pyright: ignore
+    try:
+        assert await rekey() >= 1
+    finally:
+        await database.dispose_engine()
+    async with _TestingSession() as db:
+        album = await db.get(Album, album_id)
+        assert album.match_key == albums.match_key(name, "Band")
+
+
 async def test_the_rerun_script_joins_songs_to_their_itunes_album(
     test_client, listener, songs
 ):

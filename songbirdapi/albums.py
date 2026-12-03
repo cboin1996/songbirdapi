@@ -129,22 +129,40 @@ def _track_count_of(properties: dict) -> int | None:
     return count if count > 0 else None
 
 
+def _disc_count(properties: dict) -> int:
+    return _int(properties.get("discCount"), 1)
+
+
+def _on_multi_disc(properties: dict) -> bool:
+    return _disc_count(properties) > 1 or _int(properties.get("discNumber"), 1) > 1
+
+
 def tagged_track_count(songs: list[dict | None]) -> int | None:
     """How many tracks an album with no stored count has, going by the tags of the
-    songs listed on it. None unless they can be trusted: every count given is the
-    same, one disc (tag counts are per disc), and no more songs than the count nor
-    one twice, which would pass for a whole album."""
+    songs listed on it. Tag counts are per disc, so the discs' counts are added.
+    None unless they can be trusted: the songs agree on how many discs there are,
+    every disc has a song, a disc's counts are all the same, and it holds no more
+    songs than that nor one twice, which would pass for a whole album."""
     tags = [p or {} for p in songs]
-    counts = {c for c in map(_track_count_of, tags) if c}
-    if len(counts) != 1:
+    disc_counts = {_disc_count(p) for p in tags}
+    if len(disc_counts) != 1:
         return None
-    if any(
-        _int(p.get(field), 1) > 1 for p in tags for field in ("discNumber", "discCount")
-    ):
+    discs: dict[int, list[dict]] = {}
+    for p in tags:
+        discs.setdefault(_int(p.get("discNumber"), 1), []).append(p)
+    if set(discs) != set(range(1, max(disc_counts.pop(), 1) + 1)):
         return None
-    count = counts.pop()
-    names = {clean(p.get("trackName")).casefold() for p in tags}
-    return count if len(names) == len(tags) <= count else None
+    total = 0
+    for on_disc in discs.values():
+        counts = {c for c in map(_track_count_of, on_disc) if c}
+        if len(counts) != 1:
+            return None
+        count = counts.pop()
+        names = {clean(p.get("trackName")).casefold() for p in on_disc}
+        if not len(names) == len(on_disc) <= count:
+            return None
+        total += count
+    return total
 
 
 async def _find(db: AsyncSession, provider_id: str | None, key: str):
@@ -304,7 +322,10 @@ async def find_or_create_album(
     provider_id = provider_id_of(properties)
     artist = album_artist_of(properties)
     key = match_key(name, artist)
-    track_count = _track_count_of(properties) if provider_id else None
+    # A multi-disc song counts only its disc: the album page asks iTunes instead.
+    track_count = None
+    if provider_id and not _on_multi_disc(properties):
+        track_count = _track_count_of(properties)
     # An album already there needs no lock; creating or promoting one does.
     found = await _find(db, provider_id, key)
     if found:

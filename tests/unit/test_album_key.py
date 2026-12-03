@@ -76,8 +76,48 @@ def _tagged(name, track_count, **over):
         ([_tagged("a", 9), {"trackName": "b"}], 9),
         ([_tagged("a", 9, discNumber=1, discCount=1)], 9),
         ([_tagged("a", 9), _tagged("b", 12)], None),
-        # Counts are per disc, so more than one disc says nothing about the album.
+        # Counts are per disc, so the total needs a song from every disc.
         ([_tagged("a", 9, discCount=2)], None),
+        (
+            [
+                _tagged("a", 9, discNumber=1, discCount=2),
+                _tagged("b", "7", discNumber="2/2", discCount="2"),
+            ],
+            16,
+        ),
+        # The same name on two discs is two tracks.
+        (
+            [
+                _tagged("a", 1, discNumber=1, discCount=2),
+                _tagged("a", 1, discNumber=2, discCount=2),
+            ],
+            2,
+        ),
+        # A disc whose songs disagree, or hold more than it has.
+        (
+            [
+                _tagged("a", 9, discNumber=1, discCount=2),
+                _tagged("b", 8, discNumber=1, discCount=2),
+                _tagged("c", 7, discNumber=2, discCount=2),
+            ],
+            None,
+        ),
+        (
+            [
+                _tagged("a", 1, discNumber=1, discCount=2),
+                _tagged("b", 1, discNumber=1, discCount=2),
+                _tagged("c", 7, discNumber=2, discCount=2),
+            ],
+            None,
+        ),
+        # Songs that disagree on how many discs there are.
+        (
+            [
+                _tagged("a", 9, discNumber=1, discCount=2),
+                _tagged("b", 7, discNumber=2, discCount=3),
+            ],
+            None,
+        ),
         ([_tagged("a", 9, discNumber="2/2")], None),
         # More rows than the count, or a song twice: a tick could be false.
         ([_tagged("a", 1), _tagged("b", 1)], None),

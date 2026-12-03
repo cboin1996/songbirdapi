@@ -200,6 +200,25 @@ async def test_same_itunes_id_is_one_album_whatever_the_name_says(
     assert lib[a.uuid]["album"]["track_count"] == 10
 
 
+async def test_a_multi_disc_songs_count_is_not_stored_as_an_itunes_albums(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    await tag(
+        test_client,
+        cookies,
+        a,
+        collectionName=f"Box {uuid.uuid4().hex[:6]}",
+        collectionId=itunes_id(),
+        trackCount=16,
+        discNumber=2,
+        discCount=4,
+    )
+    lib = await library(test_client, cookies)
+    assert lib[a.uuid]["album"]["track_count"] is None
+
+
 async def test_empty_and_zero_ids_are_not_provider_ids(test_client, listener, songs):
     cookies = await login(test_client, listener)
     a, b, c = await songs(), await songs(), await songs()

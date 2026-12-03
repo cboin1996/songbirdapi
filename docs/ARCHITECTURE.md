@@ -158,7 +158,7 @@ All tables live in the `public` schema and are managed by Alembic. The schema is
 | `song_downloads` | `id` PK, `song_id` FK, `user_id` FK, `downloaded_at` | indexed on `downloaded_at` |
 | `user_player_state` | `user_id` PK | persisted queue + index, shuffle order/seed, repeat enum, `manual_next`, current uuid, `queue_sources` JSONB |
 | `user_offline_songs` | (`user_id`, `song_id`) PK | server-side hint of which songs the user wants cached on every device |
-| `albums` | `id` PK, `name`, `artist`, `track_count`, `provider`, `provider_id` | unique by provider ID, else by lower-cased name and artist; `songs.album_id` points here; deleted when its last song goes; an album with no provider stores no `track_count`, and the album routes report one from its songs' `trackCount` tags when they agree (one disc) |
+| `albums` | `id` PK, `name`, `artist`, `track_count`, `provider`, `provider_id` | unique by provider ID, else by lower-cased name and artist; `songs.album_id` points here; deleted when its last song goes; an album with no provider stores no `track_count`, and the album routes report one from its songs' `trackCount` tags when they agree (discs added up, each needing a song); a multi-disc song's count is never stored |
 | `song_share_tokens` | `token` PK | exactly one of `song_id`, `album_id`, `playlist_id`; songs 7 days, collections 1 |
 | `edit_jobs` | `id` PK, `source_song_id` FK, status enum, `result_song_id`, `params` JSONB, `error` | `EditJobStatus`: pending, processing, done, failed, duplicate |
 | `song_edit_drafts` | (`user_id`, `song_id`) PK | autosaved editor params |

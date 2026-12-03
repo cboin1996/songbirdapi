@@ -15,8 +15,9 @@ router = APIRouter(prefix="/albums", tags=["albums"])
 
 
 class AlbumResult(AlbumSummary):
-    # "in library X of Y": X = in_library_count, Y = track_count; with no
-    # track_count the web shows "N songs", N = song_count.
+    # "in library X of Y": X = in_library_count, Y = track_count. An album with no
+    # iTunes ID has no stored count: its songs' tags give one when they agree, else
+    # it is null and the web shows no total.
     in_library_count: int
     song_count: int
     # "itunes" when the album has a provider id (missing tracks can be checked).
@@ -92,8 +93,14 @@ def _catalog_songs(listed) -> list[CatalogSong]:
 
 
 def _result(album, listed) -> AlbumResult:
+    summary = crud.album_summary(album)
+    # Never stored: it follows the tags, and only those of songs the caller sees.
+    if summary["track_count"] is None and album.provider is None:
+        summary["track_count"] = albums.tagged_track_count(
+            [s.properties for s, _ in listed]
+        )
     return AlbumResult(
-        **crud.album_summary(album),
+        **summary,
         provider=album.provider,
         in_library_count=sum(1 for _, had in listed if had),
         song_count=len(listed),

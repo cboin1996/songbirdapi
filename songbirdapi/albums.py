@@ -129,6 +129,24 @@ def _track_count_of(properties: dict) -> int | None:
     return count if count > 0 else None
 
 
+def tagged_track_count(songs: list[dict | None]) -> int | None:
+    """How many tracks an album with no stored count has, going by the tags of the
+    songs listed on it. None unless they can be trusted: every count given is the
+    same, one disc (tag counts are per disc), and no more songs than the count nor
+    one twice, which would pass for a whole album."""
+    tags = [p or {} for p in songs]
+    counts = {c for c in map(_track_count_of, tags) if c}
+    if len(counts) != 1:
+        return None
+    if any(
+        _int(p.get(field), 1) > 1 for p in tags for field in ("discNumber", "discCount")
+    ):
+        return None
+    count = counts.pop()
+    names = {clean(p.get("trackName")).casefold() for p in tags}
+    return count if len(names) == len(tags) <= count else None
+
+
 async def _find(db: AsyncSession, provider_id: str | None, key: str):
     """The album's id, locked against deletion until this transaction ends.
     Of several plain albums sharing a key, the oldest."""

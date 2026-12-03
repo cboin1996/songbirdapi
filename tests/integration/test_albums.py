@@ -156,6 +156,28 @@ async def album_exists(album_id: str) -> bool:
 # --- matching -----------------------------------------------------------------
 
 
+async def test_a_plain_album_reports_the_track_count_its_tags_agree_on(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    name = f"Tagged {uuid.uuid4().hex[:6]}"
+    await tag(
+        test_client,
+        cookies,
+        a,
+        collectionName=name,
+        collectionId="",
+        trackName="One",
+        trackCount=9,
+    )
+    found = await test_client.get(ALBUMS, params={"q": name}, cookies=cookies)
+    (album,) = found.json()["items"]
+    assert (album["track_count"], album["song_count"]) == (9, 1)
+    async with _TestingSession() as db:
+        assert (await db.get(Album, album["id"])).track_count is None
+
+
 async def test_same_itunes_id_is_one_album_whatever_the_name_says(
     test_client, listener, songs
 ):
@@ -1046,7 +1068,14 @@ async def test_search_shows_in_library_x_of_y_or_a_song_count(
         trackName="B",
         trackNumber=2,
     )
-    await tag(test_client, cookies, c, collectionName=f"Tape {word}", trackName="C")
+    await tag(
+        test_client,
+        cookies,
+        c,
+        collectionName=f"Tape {word}",
+        trackName="C",
+        trackCount=0,
+    )
 
     items = {r["name"]: r for r in (await search(test_client, cookies, word))["items"]}
     assert items[f"Store {word}"]["in_library_count"] == 2
@@ -1367,8 +1396,10 @@ async def test_an_album_with_no_provider_is_matched_by_name_and_artist(
     assert body["missing"][0]["collectionName"] == name
     assert body["missing"][0]["collectionArtistName"] == "Band"
     assert body["missing"][0]["collectionId"] == ""
-    # A guess changes nothing stored.
-    assert body["album"]["track_count"] is None
+    # A guess changes nothing stored; the count reported is the song's own tag.
+    assert body["album"]["track_count"] == 10
+    async with _TestingSession() as db:
+        assert (await db.get(Album, album_id)).track_count is None
     assert body["album"]["provider"] is None
 
 

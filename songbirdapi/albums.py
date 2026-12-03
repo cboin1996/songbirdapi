@@ -7,6 +7,7 @@ rules below in SQL; keep the two in step (the backfill parity test checks it).
 Albums are matched on match_key, which a later migration filled in.
 """
 
+import asyncio
 import math
 import re
 import unicodedata
@@ -16,6 +17,7 @@ from sqlalchemy import delete, exists, func, literal_column, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .file_tags import write_album_tags
 from .models import Album, Song, UserSong
 
 ITUNES = "itunes"
@@ -128,6 +130,53 @@ async def lock_key(db: AsyncSession, key: str) -> None:
     await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
 
 
+async def _promote(
+    db: AsyncSession, provider_id: str, name: str, artist: str, count: int | None
+) -> str | None:
+    """The plain album with these names becomes the iTunes album, keeping its
+    songs, so tagging one of them from iTunes makes no twin. The oldest, if
+    several. Held under the key's lock."""
+    album = (
+        await db.execute(
+            select(Album)
+            .where(Album.provider.is_(None), Album.match_key == match_key(name, artist))
+            .order_by(Album.created_at, Album.id)
+            .limit(1)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if album is None:
+        return None
+    album.provider, album.provider_id, album.track_count = ITUNES, provider_id, count
+    set_names(album, name, artist)
+    await db.flush()
+    return album.id
+
+
+async def _itunes_by_key(db: AsyncSession, song: Song) -> Album | None:
+    """The oldest iTunes album matching the song's names, among those its owner
+    can see: for a shared song, ones with a shared song,
+    so nobody's private album names or numbers another's."""
+    properties = song.properties or {}
+    name = clean(properties.get("collectionName"))
+    if song.owner_id is None:
+        visible = exists().where(Song.album_id == Album.id, Song.owner_id.is_(None))
+    else:
+        visible = _visible_to(song.owner_id)
+    result = await db.execute(
+        select(Album)
+        .where(
+            Album.provider == ITUNES,
+            Album.match_key == match_key(name, album_artist_of(properties)),
+            visible,
+        )
+        .order_by(Album.created_at, Album.id)
+        .limit(1)
+        .with_for_update(key_share=True, of=Album)
+    )
+    return result.scalar_one_or_none()
+
+
 async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None:
     """The album these tags put a song on, created if new. None: no album name.
 
@@ -142,7 +191,8 @@ async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None
     provider_id = provider_id_of(properties)
     artist = album_artist_of(properties)
     key = match_key(name, artist)
-    # An album already there needs no lock; creating one does.
+    track_count = _track_count_of(properties) if provider_id else None
+    # An album already there needs no lock; creating or promoting one does.
     found = await _find(db, provider_id, key)
     if found:
         return found
@@ -151,6 +201,10 @@ async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None
         found = await _find(db, provider_id, key)
         if found:
             return found
+        if provider_id:
+            promoted = await _promote(db, provider_id, name, artist, track_count)
+            if promoted:
+                return promoted
         await db.execute(
             insert(Album)
             .values(
@@ -160,11 +214,45 @@ async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None
                 match_key=key,
                 provider=ITUNES if provider_id else None,
                 provider_id=provider_id,
-                track_count=_track_count_of(properties) if provider_id else None,
+                track_count=track_count,
             )
             .on_conflict_do_nothing()
         )
     raise RuntimeError(f"could not find or create album {name!r}")
+
+
+async def _join_itunes(db: AsyncSession, song: Song) -> str | None:
+    """Put a song with no iTunes id on the iTunes album its names match, if
+    there is one, and stamp that album's tags on it. Holds the key's lock either
+    way, so an iTunes album being made for these names right now is seen."""
+    properties = song.properties or {}
+    name = clean(properties.get("collectionName"))
+    if not name or provider_id_of(properties):
+        return None
+    # Locks before the song's own row is written, the order a merge takes them.
+    with db.no_autoflush:
+        await lock_key(db, match_key(name, album_artist_of(properties)))
+        album = await _itunes_by_key(db, song)
+    if album is None:
+        return None
+    await _stamp(song, album)
+    return album.id
+
+
+async def _stamp(song: Song, album: Album) -> None:
+    """Write the album's tags on the song, so later edits keep it there. The
+    file gets the name and artist; it has no place for the iTunes id."""
+    before = song.properties or {}
+    after = {**before, **tags_for_album(album)}
+    song.properties = after
+    renamed = any(
+        clean(before.get(k)) != after[k]
+        for k in ("collectionName", "collectionArtistName")
+    )
+    if renamed and song.file_path:
+        await asyncio.to_thread(
+            write_album_tags, song.file_path, album.name, album.artist
+        )
 
 
 async def assign_album(
@@ -188,7 +276,10 @@ async def assign_album(
                 .with_for_update(key_share=True)
             )
         ).scalar_one_or_none()
-    song.album_id = chosen or await find_or_create_album(db, song.properties or {})
+    if not chosen:
+        joined = await _join_itunes(db, song)
+        chosen_by_name = joined or await find_or_create_album(db, song.properties or {})
+    song.album_id = chosen or chosen_by_name
     if song.owner_id is None and song.album_id and not chosen:
         await name_from_public(db, song.album_id, [song])
     return previous if previous != song.album_id else None

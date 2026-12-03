@@ -126,7 +126,9 @@ async def download(
         if model:
             props = model.model_dump()
             props["collectionId"] = str(props["collectionId"])
-            await crud.update_song_properties(db, song_id, props)
+            tagged = await crud.update_song_properties(db, song_id, props)
+            # As stored: joining an album by name may have added its tags.
+            props = tagged.properties if tagged else props
     except Exception:
         pass
 

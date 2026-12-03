@@ -321,6 +321,9 @@ async def test_upgrade_puts_existing_songs_on_albums(scratch_db):
 
 
 async def test_live_assignment_groups_like_the_backfill(test_client):
+    # Parity holds for songs with no iTunes album of the same name. Where there
+    # is one, live assignment now joins it and the backfill did not; see
+    # "joining iTunes albums by name" in test_albums.py.
     tag = str(uuid.uuid4())
     made: list[tuple[str, str]] = []
     async with _TestingSession() as db:

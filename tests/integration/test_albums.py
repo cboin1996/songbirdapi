@@ -319,6 +319,103 @@ async def test_concurrent_tags_of_a_new_album_make_one_album(test_client, monkey
             await albums.prune_album(db, ids[0])
 
 
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (("Home Tapes", "The Eagles"), ("home tapes", "Eagles")),
+        (("Sigh No More", "Mumford & Sons"), ("Sigh No More", "Mumford and Sons")),
+        (("I Love You.", "Neighbourhood"), ("I Love You", "Neighbourhood")),
+        (("Bouquet - EP", "Smokers"), ("Bouquet", "Smokers")),
+        (("Bouquet - Single", "Smokers"), ("Bouquet", "Smokers")),
+        (("Café Hits: Greatest", "Ens"), ("Cafe Hits - Greatest", "Ens")),
+    ],
+)
+async def test_spellings_of_one_album_share_it(
+    test_client, listener, songs, first, second
+):
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    suffix = uuid.uuid4().hex[:6]
+    for song, (name, artist) in ((a, first), (b, second)):
+        await tag(
+            test_client,
+            cookies,
+            song,
+            collectionName=name,
+            artistName=f"{artist} {suffix}",
+        )
+    lib = await library(test_client, cookies)
+    assert lib[a.uuid]["album_id"] == lib[b.uuid]["album_id"]
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("Bangerz", "Bangerz (Deluxe Version)"),
+        ("+", "\u00f7"),
+        ("\u304c", "\u304b"),
+        ("\u041c\u043e\u0440\u0435", "\u0413\u043e\u0440\u0435"),
+    ],
+)
+async def test_different_albums_stay_apart(test_client, listener, songs, first, second):
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    artist = f"Apart {uuid.uuid4().hex[:6]}"
+    await tag(test_client, cookies, a, collectionName=first, artistName=artist)
+    await tag(test_client, cookies, b, collectionName=second, artistName=artist)
+    lib = await library(test_client, cookies)
+    assert lib[a.uuid]["album_id"] != lib[b.uuid]["album_id"]
+
+
+async def test_of_two_albums_already_split_by_spelling_the_oldest_takes_new_songs(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a, b, c = await songs(), await songs(), await songs()
+    suffix = uuid.uuid4().hex[:6]
+    await tag(
+        test_client, cookies, a, collectionName="Split", artistName=f"Old {suffix}"
+    )
+    await tag(
+        test_client, cookies, b, collectionName="Other", artistName=f"Old {suffix}"
+    )
+    lib = await library(test_client, cookies)
+    # As albums made before keys existed: two spellings, two rows.
+    async with _TestingSession() as db:
+        other = await db.get(Album, lib[b.uuid]["album_id"])
+        older = await db.get(Album, lib[a.uuid]["album_id"])
+        other.name, other.match_key = "Split.", older.match_key
+        other.created_at = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        await db.commit()
+    await tag(
+        test_client, cookies, c, collectionName="split", artistName=f"Old {suffix}"
+    )
+    lib = await library(test_client, cookies)
+    assert lib[c.uuid]["album_id"] == lib[a.uuid]["album_id"]
+
+
+async def test_concurrent_tags_of_spellings_of_a_new_album_make_one_album(test_client):
+    from songbirdapi import albums
+
+    suffix = uuid.uuid4().hex[:8]
+    names = [f"Rush {suffix}", f"rush {suffix}.", f"The Rush {suffix}"]
+
+    async def one(name: str) -> str:
+        async with _TestingSession() as db:
+            album_id = await albums.find_or_create_album(
+                db, {"collectionName": name, "artistName": "Band", "collectionId": ""}
+            )
+            await db.commit()
+            return album_id
+
+    ids = await asyncio.wait_for(asyncio.gather(*(one(n) for n in names * 2)), 20)
+    try:
+        assert len(set(ids)) == 1
+    finally:
+        async with _TestingSession() as db:
+            await albums.prune_album(db, ids[0])
+
+
 # --- moves and clean-up -------------------------------------------------------
 
 

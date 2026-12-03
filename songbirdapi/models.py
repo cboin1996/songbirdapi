@@ -82,6 +82,8 @@ class Album(Base):
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     name: Mapped[str] = mapped_column(Text, nullable=False)
     artist: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    # albums.match_key(name, artist): what spellings of one album share.
+    match_key: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     track_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     provider: Mapped[str | None] = mapped_column(Text, nullable=True)
     provider_id: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -97,6 +99,7 @@ class Album(Base):
             unique=True,
             postgresql_where=text("provider IS NOT NULL"),
         ),
+        Index("ix_albums_match_key", "match_key"),
     )
 
 

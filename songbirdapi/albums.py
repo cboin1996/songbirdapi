@@ -4,6 +4,7 @@ Every place that writes a song's tags calls assign_album before committing, and
 every place that moves a song off an album or deletes a song calls prune_album
 after committing. The migration that backfilled existing songs repeats the key
 rules below in SQL; keep the two in step (the backfill parity test checks it).
+Albums are matched on match_key, which a later migration filled in.
 """
 
 import math
@@ -41,6 +42,46 @@ def provider_id_of(properties: dict) -> str | None:
     return value if _VALID_PROVIDER_ID.match(value) else None
 
 
+_EP_SUFFIX = re.compile(r"\s*-\s*(?:ep|single)$")
+_LEADING_THE = re.compile(r"^the\s+")
+
+
+def _key_part(text: str) -> str:
+    """Lower case, no leading "the", "&" as "and", letters and digits only.
+
+    Accents go from Latin letters only: in other scripts a combining mark
+    makes a different letter. A part with no letters or digits at all (an
+    album called "+") is kept as written, so such names stay apart.
+    """
+    written = clean(text).lower()
+    kept: list[str] = []
+    base = ""
+    for char in unicodedata.normalize("NFKD", written):
+        if unicodedata.combining(char) and base.isascii():
+            continue
+        if not unicodedata.combining(char):
+            base = char
+        kept.append(char)
+    folded = _LEADING_THE.sub("", "".join(kept)).replace("&", " and ")
+    plain = "".join(
+        c for c in folded if c.isalnum() or unicodedata.category(c).startswith("M")
+    )
+    return unicodedata.normalize("NFC", plain) if plain else written
+
+
+def match_key(name: str, artist: str) -> str:
+    """What two spellings of one album share. Edition words stay in it, so a
+    deluxe edition is another album. The albums migration holds a frozen copy."""
+    title = _EP_SUFFIX.sub("", clean(name).lower())
+    return f"{_key_part(title)}\x1f{_key_part(artist)}"
+
+
+def set_names(album: Album, name: str, artist: str) -> None:
+    """The one way to rename an album: its key follows."""
+    album.name, album.artist = name, artist
+    album.match_key = match_key(name, artist)
+
+
 def album_artist_of(properties: dict) -> str:
     album_artist = clean(properties.get("collectionArtistName"))
     if album_artist:
@@ -67,25 +108,31 @@ def _track_count_of(properties: dict) -> int | None:
     return count if count > 0 else None
 
 
-async def _find(db: AsyncSession, provider_id: str | None, name: str, artist: str):
-    """The album's id, locked against deletion until this transaction ends."""
+async def _find(db: AsyncSession, provider_id: str | None, key: str):
+    """The album's id, locked against deletion until this transaction ends.
+    Of several plain albums sharing a key, the oldest."""
     stmt = select(Album.id).with_for_update(key_share=True)
     if provider_id:
         stmt = stmt.where(Album.provider == ITUNES, Album.provider_id == provider_id)
     else:
-        stmt = stmt.where(
-            Album.provider.is_(None),
-            func.lower(Album.name) == func.lower(name),
-            func.lower(Album.artist) == func.lower(artist),
+        stmt = (
+            stmt.where(Album.provider.is_(None), Album.match_key == key)
+            .order_by(Album.created_at, Album.id)
+            .limit(1)
         )
     return (await db.execute(stmt)).scalar_one_or_none()
+
+
+async def lock_key(db: AsyncSession, key: str) -> None:
+    """Held until the transaction ends: one creator per key at a time."""
+    await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
 
 
 async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None:
     """The album these tags put a song on, created if new. None: no album name.
 
-    Two songs of a new album tagged at once both try to insert; the unique
-    indexes let one win and the other reads its row. The row is locked
+    Two songs of a new album tagged at once: the lock on its key lets one
+    create it while the other waits, then finds it. The row is locked
     (KEY SHARE) so prune_album can't delete it before this transaction's song
     points at it. Must run inside the caller's transaction, before its commit.
     """
@@ -94,8 +141,14 @@ async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None
         return None
     provider_id = provider_id_of(properties)
     artist = album_artist_of(properties)
+    key = match_key(name, artist)
+    # An album already there needs no lock; creating one does.
+    found = await _find(db, provider_id, key)
+    if found:
+        return found
+    await lock_key(db, key)
     for _ in range(3):
-        found = await _find(db, provider_id, name, artist)
+        found = await _find(db, provider_id, key)
         if found:
             return found
         await db.execute(
@@ -104,6 +157,7 @@ async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None
                 id=str(uuid.uuid4()),
                 name=name,
                 artist=artist,
+                match_key=key,
                 provider=ITUNES if provider_id else None,
                 provider_id=provider_id,
                 track_count=_track_count_of(properties) if provider_id else None,
@@ -167,7 +221,7 @@ async def name_from_public(db: AsyncSession, album_id: str, joined: list[Song]) 
     properties = first.properties or {}
     name = clean(properties.get("collectionName"))
     if name:
-        album.name, album.artist = name, album_artist_of(properties)
+        set_names(album, name, album_artist_of(properties))
 
 
 def tags_for_album(album: Album) -> dict:

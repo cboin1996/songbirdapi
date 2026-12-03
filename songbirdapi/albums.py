@@ -127,6 +127,52 @@ async def _find(db: AsyncSession, provider_id: str | None, key: str):
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
+# A chain longer than this is not followed. There are no cycles: a merged album
+# is deleted and ids are never reused.
+_MAX_MERGE_CHAIN = 10
+
+
+async def resolve_id(db: AsyncSession, album_id: str) -> str:
+    """The id of the album this one lives on in, through the merge records.
+    Everything that takes an album id goes through here."""
+    for _ in range(_MAX_MERGE_CHAIN):
+        survivor = (
+            await db.execute(
+                select(AlbumMerge.survivor_id).where(AlbumMerge.merged_id == album_id)
+            )
+        ).scalar_one_or_none()
+        if survivor is None:
+            break
+        album_id = survivor
+    return album_id
+
+
+async def _locked(db: AsyncSession, album_id: str) -> Album | None:
+    """The album, locked against deletion until this transaction ends."""
+    result = await db.execute(
+        select(Album).where(Album.id == album_id).with_for_update(key_share=True)
+    )
+    return result.scalar_one_or_none()
+
+
+async def _merged_itunes(db: AsyncSession, provider_id: str) -> str | None:
+    """Where the songs of a merged-away iTunes album now go."""
+    merged = await db.execute(
+        select(AlbumMerge.merged_id)
+        .where(
+            AlbumMerge.merged_provider == ITUNES,
+            AlbumMerge.merged_provider_id == provider_id,
+        )
+        .order_by(AlbumMerge.merged_at.desc())
+        .limit(1)
+    )
+    merged_id = merged.scalar_one_or_none()
+    if merged_id is None:
+        return None
+    album = await _locked(db, await resolve_id(db, merged_id))
+    return album.id if album else None
+
+
 async def lock_key(db: AsyncSession, key: str) -> None:
     """Held until the transaction ends: one creator per key at a time."""
     await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
@@ -203,6 +249,9 @@ async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None
         if found:
             return found
         if provider_id:
+            survivor = await _merged_itunes(db, provider_id)
+            if survivor:
+                return survivor
             promoted = await _promote(db, provider_id, name, artist, track_count)
             if promoted:
                 return promoted
@@ -279,19 +328,29 @@ async def _resolve(
     db: AsyncSession, song: Song, pinned: str | None
 ) -> tuple[str | None, str | None]:
     """(the album the song goes on, the pinned one if it was used)."""
-    chosen = None
     if pinned:
-        chosen = (
-            await db.execute(
-                select(Album.id)
-                .where(Album.id == pinned)
-                .with_for_update(key_share=True)
-            )
-        ).scalar_one_or_none()
-    if chosen:
-        return chosen, chosen
+        album = await _locked(db, pinned)
+        if album:
+            return album.id, album.id
+        # Merged away since it was picked (or being merged just now, which the
+        # lock above waited for): its songs' tags are the survivor's.
+        survivor = await resolve_id(db, pinned)
+        album = await _locked(db, survivor) if survivor != pinned else None
+        if album:
+            await _stamp(song, album)
+            return album.id, album.id
     joined = await _join_itunes(db, song)
-    return joined or await find_or_create_album(db, song.properties or {}), None
+    if joined:
+        return joined, None
+    properties = song.properties or {}
+    album_id = await find_or_create_album(db, properties)
+    wanted = provider_id_of(properties)
+    if wanted and album_id:
+        album = await _locked(db, album_id)
+        # Its iTunes album was merged into this one.
+        if album.provider_id != wanted:
+            await _stamp(song, album)
+    return album_id, None
 
 
 async def name_from_public(db: AsyncSession, album_id: str, joined: list[Song]) -> None:
@@ -352,6 +411,8 @@ def _visible_to(user_id: str):
 
 
 async def visible_album(db: AsyncSession, user_id: str, album_id: str) -> Album | None:
+    """The album at this id, or the one it was merged into, if you can see it."""
+    album_id = await resolve_id(db, album_id)
     result = await db.execute(
         select(Album).where(Album.id == album_id, _visible_to(user_id))
     )

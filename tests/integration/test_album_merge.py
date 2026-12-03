@@ -7,11 +7,14 @@ import eyed3
 import pytest
 from sqlalchemy import select
 from songbirdapi import albums, crud
-from songbirdapi.models import Album, AlbumMerge, Song
+from songbirdapi.models import Album, AlbumMerge, EditJob, Song, SongShareToken
 from songbirdapi.routes import (
-    ALBUMS,
     admin_album_merge_path,
+    album_library_path,
+    album_missing_path,
     album_path,
+    edit_job_path,
+    edit_song_path,
     share_album_path,
     share_info_path,
 )
@@ -24,6 +27,7 @@ from .test_albums import (  # noqa: F401 (fixtures)
     login,
     publish,
     songs,
+    store,
     tag,
 )
 from .test_imports import MINIMAL_MP3
@@ -161,6 +165,83 @@ async def test_a_song_landing_on_the_album_as_it_is_merged_moves_too(
         await db.commit()
     assert (await asyncio.wait_for(merging, 20)).status_code == 200
     assert (await stored(late.uuid)).album_id == new
+
+
+async def test_a_merged_albums_id_opens_the_survivor_everywhere(
+    test_client, listener, admin_user, songs, store
+):
+    cookies = await login(test_client, listener)
+    a, _, old, new = await two_albums(test_client, cookies, songs)
+    c = await songs()
+    await tag(test_client, cookies, c, collectionName=f"Third {uuid.uuid4().hex[:8]}")
+    last = (await library(test_client, cookies))[c.uuid]["album_id"]
+    # A into B, then B into C: A's id still opens C.
+    await merge(test_client, admin_user, old, new)
+    await merge(test_client, admin_user, new, last)
+    await publish(a.uuid)
+    cookies = await login(test_client, listener)
+
+    for merged in (old, new):
+        resp = await test_client.get(album_path(merged), cookies=cookies)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["album"]["id"] == last
+    resp = await test_client.get(album_missing_path(old), cookies=cookies)
+    assert resp.json()["album"]["id"] == last
+    resp = await test_client.post(album_library_path(old), cookies=cookies)
+    assert resp.status_code == 200, resp.text
+    link = await test_client.post(share_album_path(old), json={}, cookies=cookies)
+    assert link.status_code == 200, link.text
+    async with _TestingSession() as db:
+        token = await db.get(SongShareToken, link.json()["token"])
+        assert token.album_id == last
+
+
+async def test_an_album_picked_before_it_was_merged_means_the_survivor(
+    test_client, listener, admin_user, songs
+):
+    cookies = await login(test_client, listener)
+    a, b, old, new = await two_albums(test_client, cookies, songs)
+    picked_tags = dict((await stored(a.uuid)).properties)
+    await merge(test_client, admin_user, old, new)
+    # As a queued edit job does when it runs: old tags, old pinned id.
+    late = await songs()
+    async with _TestingSession() as db:
+        await crud.update_song_properties(db, late.uuid, picked_tags, album_id=old)
+    survivor = (await stored(b.uuid)).properties
+    row = await stored(late.uuid)
+    assert row.album_id == new
+    assert row.properties["collectionName"] == survivor["collectionName"]
+    # And as the editor's pick when the edit is asked for.
+    cookies = await login(test_client, listener)
+    resp = await test_client.post(
+        edit_song_path(a.uuid), json={"params": {"album": {"id": old}}}, cookies=cookies
+    )
+    assert resp.status_code == 202, resp.text
+    job = await test_client.get(edit_job_path(resp.json()["job_id"]), cookies=cookies)
+    async with _TestingSession() as db:
+        queued = await db.get(EditJob, job.json()["job_id"])
+        assert queued.params["album_id"] == new
+
+
+async def test_a_merged_away_itunes_id_lands_on_the_survivor(
+    test_client, listener, admin_user, songs
+):
+    cookies = await login(test_client, listener)
+    a, b, plain, itunes = await two_albums(test_client, cookies, songs)
+    gone_id = (await stored(b.uuid)).properties["collectionId"]
+    tags = dict((await stored(b.uuid)).properties)
+    # The iTunes album merged away, into the plain one.
+    await merge(test_client, admin_user, itunes, plain)
+    cookies = await login(test_client, listener)
+    late = await songs()
+    await tag(test_client, cookies, late, **tags)
+    row = await stored(late.uuid)
+    assert row.album_id == plain
+    assert row.properties["collectionName"].startswith("Rumours (Local)")
+    assert row.properties["collectionId"] == ""
+    async with _TestingSession() as db:
+        found = await db.execute(select(Album.id).where(Album.provider_id == gone_id))
+        assert found.first() is None
 
 
 async def test_a_file_that_cannot_be_retagged_is_logged_and_the_merge_stands(

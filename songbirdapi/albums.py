@@ -377,14 +377,24 @@ async def search_visible(
     return rows[:limit], len(rows) > limit
 
 
+def _store_key(name: str, artist: str) -> str:
+    """The key an iTunes search result would have as a songbird album."""
+    return match_key(name, album_artist_of({"artistName": artist}))
+
+
+# Which of several albums sharing a key answers: an iTunes one, then the oldest.
+_KEY_ORDER = (Album.provider.is_(None), Album.created_at, Album.id)
+
+
 async def match_visible(
     db: AsyncSession, user_id: str, wanted: list[tuple[str, str, str]]
 ) -> dict[str, str]:
     """Which store albums are on songbird: (provider_id, name, artist) each,
     answered as {provider_id: album id} for those you can see. By iTunes ID,
-    else by name and artist ignoring case, among albums with no ID. One query."""
+    else by match key. One query."""
     if not wanted:
         return {}
+    keys = {pid: _store_key(name, artist) for pid, name, artist in wanted}
     rows = (
         (
             await db.execute(
@@ -392,38 +402,49 @@ async def match_visible(
                 .where(
                     _visible_to(user_id),
                     or_(
-                        Album.provider_id.in_([pid for pid, _, _ in wanted]),
-                        func.lower(Album.name).in_(
-                            [clean(name).lower() for _, name, _ in wanted]
-                        ),
+                        Album.provider_id.in_(list(keys)),
+                        Album.match_key.in_(list(keys.values())),
                     ),
                 )
-                .order_by(Album.id)
+                .order_by(*_KEY_ORDER)
             )
         )
         .scalars()
         .all()
     )
     by_id = {a.provider_id: a.id for a in rows if a.provider == ITUNES}
-    by_name: dict[tuple[str, str], str] = {}
+    by_key: dict[str, str] = {}
     for a in rows:
-        if a.provider is None:
-            by_name.setdefault((a.name.lower(), a.artist.lower()), a.id)
+        by_key.setdefault(a.match_key, a.id)
     found = {}
-    for pid, name, artist in wanted:
-        album_id = by_id.get(pid) or by_name.get(
-            (clean(name).lower(), clean(artist).lower())
-        )
+    for pid, key in keys.items():
+        album_id = by_id.get(pid) or by_key.get(key)
         if album_id:
             found[pid] = album_id
     return found
 
 
-def same_name(a: Album, name: str, artist: str) -> bool:
-    return (
-        clean(name).lower() == a.name.lower()
-        and clean(artist).lower() == a.artist.lower()
+async def visible_by_key(
+    db: AsyncSession, user_id: str, name: str, album_artist: str, track_artist: str
+) -> Album | None:
+    """The album you can see that a song tagged with these names would match."""
+    if not clean(name):
+        return None
+    artist = album_artist_of(
+        {"collectionArtistName": album_artist, "artistName": track_artist}
     )
+    result = await db.execute(
+        select(Album)
+        .where(Album.match_key == match_key(name, artist), _visible_to(user_id))
+        .order_by(*_KEY_ORDER)
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+def same_name(a: Album, name: str, artist: str) -> bool:
+    """Whether a store album's names are this album's, however they're spelled."""
+    return _store_key(name, artist) == match_key(a.name, a.artist)
 
 
 async def prune_album(db: AsyncSession, album_id: str | None) -> None:
@@ -586,19 +607,24 @@ def _number_and_name(p: dict) -> tuple[int, int, str]:
     )
 
 
+def _number_and_key(p: dict) -> tuple[int, int, str]:
+    disc, number, name = _number_and_name(p)
+    return disc, number, _key_part(name)
+
+
 def missing_tracks(provider_tracks: list[dict], catalog: list[Song]) -> list[dict]:
     """Provider tracks no catalog song stands for.
 
     A track is there when a catalog song has its (disc, track); when either
-    side's track number is 0, a song with the same trimmed, lower-cased name.
+    side's track number is 0, a song whose name matches as album names do.
     """
-    have = [_number_and_name(s.properties or {}) for s in catalog]
+    have = [_number_and_key(s.properties or {}) for s in catalog]
     numbered = {(d, t) for d, t, _ in have if t > 0}
     names_any = {n for _, _, n in have}
     names_unnumbered = {n for _, t, n in have if t == 0}
     missing = []
     for track in provider_tracks:
-        disc, number, name = _number_and_name(track)
+        disc, number, name = _number_and_key(track)
         if number > 0 and (disc, number) in numbered:
             continue
         if number == 0 and name in names_any:

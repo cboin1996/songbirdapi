@@ -1382,6 +1382,78 @@ async def test_store_albums_are_matched_to_albums_on_songbird(
     assert body["matches"] == []
 
 
+async def test_a_store_album_spelled_differently_is_on_songbird(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    suffix = uuid.uuid4().hex[:8]
+    s = await songs()
+    await tag(
+        test_client,
+        cookies,
+        s,
+        collectionName=f"Babel {suffix}",
+        artistName="Mumford and Sons",
+    )
+    album_id = (await library(test_client, cookies))[s.uuid]["album_id"]
+    asked = {
+        "items": [
+            {
+                "provider_id": "321",
+                "name": f"Babel {suffix}",
+                "artist": "Mumford & Sons",
+            }
+        ]
+    }
+    body = (
+        await test_client.post(f"{ALBUMS}/match", json=asked, cookies=cookies)
+    ).json()
+    assert [m["album_id"] for m in body["matches"]] == [album_id]
+
+
+async def test_a_plain_album_finds_its_itunes_album_and_tracks_despite_spelling(
+    test_client, listener, songs, store
+):
+    cookies = await login(test_client, listener)
+    name = f"Tape {uuid.uuid4().hex[:8]}"
+    album_id = await _tape(test_client, cookies, songs, name)
+    pid = _provider_id()
+    store.found = [_itunes_album(pid, f"The {name}.", "band", 2)]
+    # Numberless on iTunes, so only the name can say "One" is here.
+    store.tracks[pid] = [_itunes_track(0, "One!", pid), _itunes_track(2, "Two", pid)]
+
+    body = (await test_client.get(album_missing_path(album_id), cookies=cookies)).json()
+
+    assert body["match"]["provider_id"] == pid
+    assert [t["trackName"] for t in body["missing"]] == ["Two"]
+
+
+async def test_album_search_names_the_album_a_spelling_would_join(
+    test_client, listener, other_listener, songs
+):
+    cookies = await login(test_client, listener)
+    suffix = uuid.uuid4().hex[:8]
+    s = await songs()
+    await tag(
+        test_client, cookies, s, collectionName=f"Bouquet {suffix}", artistName="Band"
+    )
+    album_id = (await library(test_client, cookies))[s.uuid]["album_id"]
+    typed = {"q": f"bouquet {suffix} - EP", "track_artist": "The Band feat. X"}
+
+    body = (await test_client.get(ALBUMS, params=typed, cookies=cookies)).json()
+    assert body["key_match"]["id"] == album_id
+
+    for params, who in (
+        ({**typed, "q": f"Bouquet {suffix} (Live)"}, listener),
+        ({"q": f"Bouquet {suffix}"}, listener),
+        (typed, other_listener),
+    ):
+        test_client.cookies.clear()
+        theirs = await login(test_client, who)
+        body = (await test_client.get(ALBUMS, params=params, cookies=theirs)).json()
+        assert body["key_match"] is None
+
+
 async def test_missing_tracks_of_another_users_private_album_is_404(
     test_client, listener, other_listener, songs, itunes
 ):

@@ -145,7 +145,9 @@ async def _preview(
         return len(titles[merged_id])
 
 
-async def _merge(merged_id: str, survivor_id: str, say: Callable) -> int | None:
+async def _merge(
+    merged_id: str, survivor_id: str, say: Callable, unwritten: list[str]
+) -> int | None:
     """Merge the pair and retag its files. Returns the songs moved, or None when
     skipped or failed; a failure is reported and the run carries on."""
     try:
@@ -164,10 +166,11 @@ async def _merge(merged_id: str, survivor_id: str, say: Callable) -> int | None:
     )
     for path in await albums.retag_files(done.song_ids):
         say(f"  could not retag {_safe(path)}")
+        unwritten.append(path)
     return len(done.song_ids)
 
 
-async def _retag(merged_id: str, say: Callable) -> int | None:
+async def _retag(merged_id: str, say: Callable, unwritten: list[str]) -> int | None:
     """Retag the files of the album an earlier run merged this one into."""
     async with database.session_scope() as db:
         if not await _already_merged(db, merged_id):
@@ -183,6 +186,7 @@ async def _retag(merged_id: str, say: Callable) -> int | None:
     say(f"retagged {survivor_id}: {len(song_ids) - len(failed)} of {len(song_ids)}")
     for path in failed:
         say(f"  could not retag {_safe(path)}")
+        unwritten.append(path)
     return len(song_ids)
 
 
@@ -196,20 +200,24 @@ async def run(
     songs moved or retagged)."""
     merged = skipped = moved = 0
     plan = _Plan()
+    unwritten: list[str] = []
     for merged_id, survivor_id in pairs:
         if retag:
-            count = await _retag(merged_id, say)
+            count = await _retag(merged_id, say, unwritten)
         elif dry_run:
             count = await _preview(merged_id, survivor_id, plan, say)
         else:
-            count = await _merge(merged_id, survivor_id, say)
+            count = await _merge(merged_id, survivor_id, say, unwritten)
         if count is None:
             skipped += 1
         else:
             merged += 1
             moved += count
     verb = "retagged" if retag else "would merge" if dry_run else "merged"
-    say(f"{verb} {merged} pairs ({moved} songs), skipped {skipped}")
+    summary = f"{verb} {merged} pairs ({moved} songs), skipped {skipped}"
+    if unwritten:
+        summary += f", {len(unwritten)} files not retagged"
+    say(summary)
     return merged, skipped, moved
 
 

@@ -364,6 +364,21 @@ async def test_the_script_can_retag_the_files_of_pairs_already_merged(
     )
 
 
+async def test_the_scripts_summary_counts_files_it_could_not_retag(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a, _, old, new = await two_albums(test_client, cookies, songs)
+    with open(a.file_path, "wb") as f:
+        f.write(b"not audio")
+    said: list[str] = []
+    await merge_albums.run([(old, new)], False, said.append)
+    assert said[-1] == "merged 1 pairs (1 songs), skipped 0, 1 files not retagged"
+    await merge_albums.run([(old, new)], False, said.append, retag=True)
+    # --retag covers the whole survivor: the other song has no file at all.
+    assert said[-1].endswith(", 2 files not retagged")
+
+
 async def test_the_dry_run_prints_names_without_terminal_codes_and_flags_symbols(
     test_client, listener, songs
 ):

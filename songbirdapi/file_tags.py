@@ -26,7 +26,9 @@ def write_album_tags(file_path: str, name: str, artist: str) -> bool:
                 audio.initTag()
             audio.tag.album = name
             audio.tag.album_artist = artist
-            audio.tag.save()
+            # eyed3 reads ID3 v2.2 but can't write it.
+            old = audio.tag.version[:2] == (2, 2)
+            audio.tag.save(version=eyed3.id3.ID3_V2_3 if old else None)
         elif ext == ".m4a":
             audio = MP4(file_path)
             audio["\xa9alb"] = [name]

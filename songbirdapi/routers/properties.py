@@ -72,8 +72,8 @@ class TagResponse(BaseModel):
 
 
 class ItunesFilterParams(BaseModel):
-    limit: int = Field(10, gt=0, le=50)
-    """limit of values to return"""
+    limit: int = Field(10, gt=0, le=200)
+    """limit of values to return (iTunes allows up to 200)"""
     query: str
     """value to search itunes for"""
     mode: Modes = Modes.SONG
@@ -100,6 +100,8 @@ async def get_properties_itunes(
 
 class FilterParams(BaseModel):
     query: str
+    limit: int = Field(50, ge=1, le=200)
+    """show more raises it; the first `n` results never change as it grows"""
 
 
 @router.get("", response_model=List[SongResponse])
@@ -108,7 +110,9 @@ async def get_properties(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return await crud.search_songs(db, filter_query.query, user_id=None)
+    return await crud.search_songs(
+        db, filter_query.query, user_id=None, limit=filter_query.limit
+    )
 
 
 class EligibilityResponse(BaseModel):

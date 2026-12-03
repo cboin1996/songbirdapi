@@ -3,7 +3,7 @@ from pydantic import BaseModel
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import crud
+from .. import albums, crud
 from ..crud import _is_publish_eligible
 from ..database import get_db
 from ..dependencies import get_current_user
@@ -156,6 +156,10 @@ async def publish_songs(
             root_song_id=None,
         )
     )
+    for album_id in {s.album_id for s in songs if s.album_id}:
+        await albums.name_from_public(
+            db, album_id, [s for s in songs if s.album_id == album_id]
+        )
     await db.commit()
     return {"published": len(ids)}
 

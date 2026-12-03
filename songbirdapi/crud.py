@@ -1,5 +1,7 @@
 import time
 import uuid as _uuid
+from bisect import bisect_left
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -7,6 +9,7 @@ from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import (
+    Album,
     AudioFormat,
     AuthSession,
     EditJob,
@@ -27,6 +30,7 @@ from .models import (
     UserSettings,
     UserSong,
 )
+from . import albums
 from .sessions import RevokeReason
 
 
@@ -42,6 +46,7 @@ async def get_songs_by_url(db: AsyncSession, url: str) -> list[Song]:
 
 async def insert_song(db: AsyncSession, song: Song) -> Song:
     db.add(song)
+    await albums.assign_album(db, song)
     await db.commit()
     await db.refresh(song)
     return song
@@ -82,7 +87,11 @@ async def release_tag_claim(db: AsyncSession, uuid: str) -> None:
 
 
 async def update_song_properties(
-    db: AsyncSession, uuid: str, properties: dict, mark_tagged: bool = False
+    db: AsyncSession,
+    uuid: str,
+    properties: dict,
+    mark_tagged: bool = False,
+    album_id: str | None = None,
 ) -> Optional[Song]:
     song = await get_song(db, uuid)
     if not song:
@@ -92,7 +101,9 @@ async def update_song_properties(
     # one stays: it is the moment a shared song stopped being open to everyone.
     if mark_tagged and song.tagged_at is None:
         song.tagged_at = datetime.now(timezone.utc)
+    left = await albums.assign_album(db, song, pinned=album_id)
     await db.commit()
+    await albums.prune_album(db, left)
     await db.refresh(song)
     return song
 
@@ -136,6 +147,8 @@ async def publish_song(
         # shared song is not open to a non-admin retag afterwards.
         if song.tagged_at is None:
             song.tagged_at = datetime.now(timezone.utc)
+        if song.album_id:
+            await albums.name_from_public(db, song.album_id, [song])
         await db.commit()
 
 
@@ -163,6 +176,8 @@ async def search_songs(
             Song.parent_song_id.is_(None),
             search_col.ilike(pattern),
         )
+        # A stable order, so a larger limit (show more) only appends.
+        .order_by(Song.created_at, Song.uuid)
         .limit(limit)
     )
     return list(result.scalars().all())
@@ -356,10 +371,22 @@ async def delete_user(db: AsyncSession, user_id: str) -> bool:
 # --- library ---
 
 
+def album_summary(album: Album | None) -> dict | None:
+    if album is None:
+        return None
+    return {
+        "id": album.id,
+        "name": album.name,
+        "artist": album.artist,
+        "track_count": album.track_count,
+    }
+
+
 async def list_library_with_songs(db: AsyncSession, user_id: str) -> list[dict]:
     result = await db.execute(
-        select(Song, UserSong)
+        select(Song, UserSong, Album)
         .join(UserSong, Song.uuid == UserSong.song_id)
+        .outerjoin(Album, Album.id == Song.album_id)
         .where(UserSong.user_id == user_id)
         .order_by(UserSong.added_at.desc())
     )
@@ -374,13 +401,15 @@ async def list_library_with_songs(db: AsyncSession, user_id: str) -> list[dict]:
             "parent_song_id": song.parent_song_id,
             "root_song_id": song.root_song_id,
             "owner_id": song.owner_id,
+            "album_id": song.album_id,
+            "album": album_summary(album),
             "added_at": entry.added_at.isoformat(),
             "last_position": entry.last_position,
             "last_played_at": (
                 entry.last_played_at.isoformat() if entry.last_played_at else None
             ),
         }
-        for song, entry in rows
+        for song, entry, album in rows
     ]
 
 
@@ -459,9 +488,11 @@ async def delete_song(db: AsyncSession, song_id: str) -> None:
     song = await get_song(db, song_id)
     if not song:
         return
+    album_id = song.album_id
     await db.execute(delete(SongEditDraft).where(SongEditDraft.song_id == song_id))
     await db.execute(delete(Song).where(Song.uuid == song_id))
     await db.commit()
+    await albums.prune_album(db, album_id)
     if song.file_path and os.path.exists(song.file_path):
         try:
             os.remove(song.file_path)
@@ -929,13 +960,37 @@ async def list_user_drafts(db: AsyncSession, user_id: str) -> list[dict]:
 # --- share tokens ---
 
 
+SONG_SHARE_DAYS = 7
+COLLECTION_SHARE_DAYS = 1
+
+
 async def create_share_token(
-    db: AsyncSession, song_id: str, user_id: str, ttl_days: int = 7
+    db: AsyncSession,
+    song_id: str | None,
+    user_id: str,
+    ttl_days: int = SONG_SHARE_DAYS,
+    album_id: str | None = None,
+    playlist_id: str | None = None,
 ) -> SongShareToken:
+    """A link to exactly one of a song, an album or a playlist.
+
+    Making one also drops links that expired over a day ago (until then they
+    answer 410, after it 404), so the table doesn't grow for ever.
+    """
+    await db.execute(
+        delete(SongShareToken).where(
+            SongShareToken.expires_at < datetime.now(timezone.utc) - timedelta(days=1)
+        )
+    )
     token = str(_uuid.uuid4())
     expires_at = datetime.now(timezone.utc) + timedelta(days=ttl_days)
     entry = SongShareToken(
-        token=token, song_id=song_id, created_by=user_id, expires_at=expires_at
+        token=token,
+        song_id=song_id,
+        album_id=album_id,
+        playlist_id=playlist_id,
+        created_by=user_id,
+        expires_at=expires_at,
     )
     db.add(entry)
     await db.commit()
@@ -1030,6 +1085,118 @@ async def queue_insert(
         sources[song_id] = source
         state.queue_sources = sources
 
+    state.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(state)
+    return state
+
+
+QUEUE_MAX = 2000
+
+
+class QueueFull(Exception):
+    pass
+
+
+def _remove_from_queue(state: UserPlayerState, indices: set[int]) -> None:
+    """Take queue[i] out for each i, keeping the current song, shuffle order and
+    manual list right. One pass, however many are moved."""
+    if not indices:
+        return
+    removed_ids = [state.queue[i] for i in indices]
+    state.queue = [s for i, s in enumerate(state.queue) if i not in indices]
+    if state.shuffle and state.shuffle_order is not None:
+        gone = sorted(indices)
+        position = state.shuffle_position or 0
+        before = sum(i in indices for i in state.shuffle_order[:position])
+        state.shuffle_order = [
+            i - bisect_left(gone, i) for i in state.shuffle_order if i not in indices
+        ]
+        if before:
+            state.shuffle_position = max(0, position - before)
+    state.queue_index -= sum(i < state.queue_index for i in indices)
+    manual = list(state.manual_next or [])
+    drop = Counter(removed_ids)
+    kept = []
+    for song_id in manual:
+        if drop[song_id] > 0:
+            drop[song_id] -= 1
+        else:
+            kept.append(song_id)
+    if len(kept) != len(manual):
+        state.manual_next = kept
+
+
+async def queue_bulk_insert(
+    db: AsyncSession,
+    user_id: str,
+    song_ids: list[str],
+    position: str,
+    source: dict | None = None,
+    sources: dict[str, dict] | None = None,
+) -> UserPlayerState:
+    """Queue many songs at once, "next" or "last", in one locked transaction.
+
+    "next" puts them, in order, straight after the current song (ahead of any
+    earlier "play next" songs) and right after the current shuffle position;
+    "last" appends them to the queue and the end of the shuffle order. A song
+    already queued moves; the song playing now is never moved. Matches the web
+    player.
+    """
+    state = (
+        await db.execute(
+            select(UserPlayerState)
+            .where(UserPlayerState.user_id == user_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if state is None:
+        state = UserPlayerState(
+            user_id=user_id, queue=[], queue_index=0, manual_next=[], queue_sources={}
+        )
+        db.add(state)
+
+    queue = list(state.queue or [])
+    current = (
+        queue[state.queue_index] if 0 <= (state.queue_index or 0) < len(queue) else None
+    )
+    ids = [i for i in dict.fromkeys(song_ids) if i != current]
+    first_at: dict[str, int] = {}
+    for i, song_id in enumerate(queue):
+        first_at.setdefault(song_id, i)
+    _remove_from_queue(state, {first_at[i] for i in ids if i in first_at})
+    queue = list(state.queue or [])
+    if len(queue) + len(ids) > QUEUE_MAX:
+        await db.rollback()
+        raise QueueFull()
+
+    shuffled = state.shuffle and state.shuffle_order is not None
+    order = list(state.shuffle_order or [])
+    if position == "last":
+        for song_id in ids:
+            queue.append(song_id)
+            if shuffled:
+                order.append(len(queue) - 1)
+    else:
+        manual = list(state.manual_next or [])
+        insert_at = min(max(state.queue_index, -1) + 1, len(queue))
+        for k, song_id in enumerate(ids):
+            at = insert_at + k
+            queue.insert(at, song_id)
+            if shuffled:
+                order = [i + 1 if i >= at else i for i in order]
+                order.insert((state.shuffle_position or 0) + 1 + k, at)
+        state.manual_next = ids + manual
+    state.queue = queue
+    if shuffled:
+        state.shuffle_order = order
+    if source or sources:
+        merged = dict(state.queue_sources or {})
+        for song_id in ids:
+            chosen = (sources or {}).get(song_id) or source
+            if chosen:
+                merged[song_id] = chosen
+        state.queue_sources = merged
     state.updated_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(state)
@@ -1197,6 +1364,20 @@ async def get_playlist_songs(db: AsyncSession, playlist_id: str) -> list[Song]:
     return list(result.scalars().all())
 
 
+async def playlist_has_song(db: AsyncSession, playlist_id: str, song_uuid: str) -> bool:
+    result = await db.execute(
+        select(
+            select(PlaylistSong.song_uuid)
+            .where(
+                PlaylistSong.playlist_id == playlist_id,
+                PlaylistSong.song_uuid == song_uuid,
+            )
+            .exists()
+        )
+    )
+    return bool(result.scalar())
+
+
 async def bulk_add_songs_to_playlist(
     db: AsyncSession, playlist_id: str, song_uuids: list[str]
 ) -> None:
@@ -1205,7 +1386,8 @@ async def bulk_add_songs_to_playlist(
             PlaylistSong.playlist_id == playlist_id
         )
     )
-    max_pos = result.scalar_one_or_none() or -1
+    max_pos = result.scalar_one_or_none()
+    max_pos = -1 if max_pos is None else max_pos  # 0 is a real position
     existing_result = await db.execute(
         select(PlaylistSong.song_uuid).where(PlaylistSong.playlist_id == playlist_id)
     )
@@ -1231,7 +1413,8 @@ async def add_song_to_playlist(
             PlaylistSong.playlist_id == playlist_id
         )
     )
-    max_pos = result.scalar_one_or_none() or -1
+    max_pos = result.scalar_one_or_none()
+    max_pos = -1 if max_pos is None else max_pos  # 0 is a real position
     ps = PlaylistSong(
         playlist_id=playlist_id, song_uuid=song_uuid, position=max_pos + 1
     )

@@ -26,6 +26,7 @@ class SongResponse(BaseModel):
     root_song_id: str | None = None
     parent_song_id: str | None = None
     source: str | None = None
+    album_id: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -43,11 +44,20 @@ class SongResponse(BaseModel):
                 "root_song_id": getattr(data, "root_song_id", None),
                 "parent_song_id": getattr(data, "parent_song_id", None),
                 "source": getattr(data, "source", None),
+                "album_id": getattr(data, "album_id", None),
             }
         return data
 
 
+class AlbumSummary(BaseModel):
+    id: str
+    name: str
+    artist: str
+    track_count: int | None = None
+
+
 class LibrarySongResponse(SongResponse):
+    album: AlbumSummary | None = None
     added_at: str
     last_position: float
     last_played_at: str | None

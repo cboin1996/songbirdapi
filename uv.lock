@@ -2140,7 +2140,7 @@ wheels = [
 
 [[package]]
 name = "songbirdapi"
-version = "0.0.25"
+version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
@@ -2153,6 +2153,7 @@ dependencies = [
     { name = "pyjwt" },
     { name = "python-dotenv" },
     { name = "python-multipart" },
+    { name = "requests" },
     { name = "songbirdcore" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "uvicorn" },
@@ -2190,6 +2191,7 @@ requires-dist = [
     { name = "python-dotenv" },
     { name = "python-multipart" },
     { name = "redis", marker = "extra == 'dev'" },
+    { name = "requests" },
     { name = "songbirdcore", specifier = ">=0.1.14" },
     { name = "sqlalchemy", extras = ["asyncio"] },
     { name = "uvicorn" },

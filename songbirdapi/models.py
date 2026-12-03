@@ -4,6 +4,7 @@ from typing import Optional
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     Boolean,
     DateTime,
     Enum as SAEnum,
@@ -14,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     cast,
+    text,
     Date,
     func,
 )
@@ -67,6 +69,46 @@ class User(Base):
     )
 
 
+class Album(Base):
+    """An album, shared by every user. Visible to a user through its songs.
+
+    A provider album (iTunes today) is keyed by (provider, provider_id); one with
+    no provider is keyed by its lower-cased name and album artist. artist is ''
+    when unknown, never NULL, so the name/artist key never treats NULLs as distinct.
+    """
+
+    __tablename__ = "albums"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    artist: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    track_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    provider: Mapped[str | None] = mapped_column(Text, nullable=True)
+    provider_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_albums_provider",
+            "provider",
+            "provider_id",
+            unique=True,
+            postgresql_where=text("provider IS NOT NULL"),
+        ),
+    )
+
+
+Index(
+    "uq_albums_name_artist",
+    func.lower(Album.name),
+    func.lower(Album.artist),
+    unique=True,
+    postgresql_where=Album.provider.is_(None),
+)
+
+
 class Song(Base):
     __tablename__ = "songs"
 
@@ -91,12 +133,16 @@ class Song(Base):
     )
     owner_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     source: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+    album_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("albums.id", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
 
     __table_args__ = (
         Index("idx_songs_url", "url"),
+        Index("idx_songs_album_id", "album_id"),
         Index("idx_songs_props", "properties", postgresql_using="gin"),
     )
 
@@ -196,11 +242,19 @@ class SongDownload(Base):
 
 
 class SongShareToken(Base):
+    """A share link to exactly one of: a song, an album or a playlist."""
+
     __tablename__ = "song_share_tokens"
 
     token: Mapped[str] = mapped_column(Text, primary_key=True)
-    song_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("songs.uuid", ondelete="CASCADE"), nullable=False
+    song_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("songs.uuid", ondelete="CASCADE"), nullable=True
+    )
+    album_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("albums.id", ondelete="CASCADE"), nullable=True
+    )
+    playlist_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("playlists.id", ondelete="CASCADE"), nullable=True
     )
     created_by: Mapped[str] = mapped_column(
         Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
@@ -210,6 +264,14 @@ class SongShareToken(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("idx_song_share_tokens_expires_at", "expires_at"),
+        CheckConstraint(
+            "num_nonnulls(song_id, album_id, playlist_id) = 1",
+            name="ck_share_one_target",
+        ),
     )
 
 

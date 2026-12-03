@@ -4,6 +4,7 @@ from songbirdapi.routes import (
     AUTH_LOGIN,
     PLAYER_STATE,
     PLAYER_QUEUE,
+    PLAYER_QUEUE_BULK,
     PLAYER_QUEUE_REORDER,
     player_queue_song_path,
 )
@@ -519,3 +520,231 @@ async def test_queue_reorder_requires_auth(test_client: AsyncClient):
         json={"from_position": 0, "to_position": 1},
     )
     assert resp.status_code == 401
+
+
+# --- Bulk queue insert ---
+
+
+async def _seed(test_client, cookies, **state):
+    body = {
+        "shuffle": False,
+        "repeat": "off",
+        "queue": [],
+        "queue_index": 0,
+        "shuffle_order": None,
+        "shuffle_seed": None,
+        "shuffle_position": 0,
+        "manual_next": [],
+        **state,
+    }
+    resp = await test_client.put(PLAYER_STATE, json=body, cookies=cookies)
+    assert resp.status_code in (200, 204), resp.text
+
+
+async def _bulk(test_client, cookies, song_ids, position, source=None):
+    resp = await test_client.post(
+        PLAYER_QUEUE_BULK,
+        json={"song_ids": song_ids, "position": position, "source": source},
+        cookies=cookies,
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def test_bulk_last_keeps_all_ten_in_order_after_a_reread(
+    test_client: AsyncClient, regular_user
+):
+    cookies = await login(test_client, regular_user)
+    await _seed(test_client, cookies, queue=["a", "b"], current_song_uuid="a")
+    ten = [f"t{i}" for i in range(10)]
+    source = {"id": "album:x", "label": "X", "href": "/library?view=albums&album=x"}
+    await _bulk(test_client, cookies, ten, "last", source)
+
+    body = (await test_client.get(PLAYER_STATE, cookies=cookies)).json()
+    assert body["queue"] == ["a", "b", *ten]
+    assert body["queue_index"] == 0
+    assert body["queue_sources"]["t9"] == source
+
+
+async def test_bulk_per_song_sources_override_the_shared_one(
+    test_client: AsyncClient, regular_user
+):
+    cookies = await login(test_client, regular_user)
+    await _seed(test_client, cookies, queue=["a"], current_song_uuid="a")
+    shared = {"id": "library", "label": "Library", "href": "/library"}
+    own = {"id": "library", "label": "Library", "href": "/library?song=y"}
+    resp = await test_client.post(
+        PLAYER_QUEUE_BULK,
+        json={
+            "song_ids": ["x", "y"],
+            "position": "last",
+            "source": shared,
+            "sources": {"y": own},
+        },
+        cookies=cookies,
+    )
+    body = resp.json()
+    assert body["queue_sources"]["x"] == shared
+    assert body["queue_sources"]["y"] == own
+
+
+async def test_bulk_next_goes_straight_after_the_current_song(
+    test_client: AsyncClient, regular_user
+):
+    cookies = await login(test_client, regular_user)
+    await _seed(
+        test_client,
+        cookies,
+        queue=["a", "m", "b", "c"],
+        queue_index=0,
+        manual_next=["m"],
+        current_song_uuid="a",
+    )
+    body = await _bulk(test_client, cookies, ["x", "y"], "next")
+    assert body["queue"] == ["a", "x", "y", "m", "b", "c"]
+    assert body["manual_next"] == ["x", "y", "m"]
+    assert body["queue_index"] == 0
+
+
+async def test_play_last_with_shuffle_on_is_last_in_the_shuffle_order(
+    test_client: AsyncClient, regular_user
+):
+    cookies = await login(test_client, regular_user)
+    await _seed(
+        test_client,
+        cookies,
+        queue=["a", "b", "c"],
+        shuffle=True,
+        shuffle_order=[2, 0, 1],
+        shuffle_seed=1,
+        current_song_uuid="c",
+        queue_index=2,
+    )
+    body = await _bulk(test_client, cookies, ["z"], "last")
+    assert body["queue"] == ["a", "b", "c", "z"]
+    assert body["shuffle_order"] == [2, 0, 1, 3]
+
+
+async def test_play_next_with_shuffle_on_plays_right_after_the_current_song(
+    test_client: AsyncClient, regular_user
+):
+    cookies = await login(test_client, regular_user)
+    await _seed(
+        test_client,
+        cookies,
+        queue=["a", "b", "c"],
+        shuffle=True,
+        shuffle_order=[2, 0, 1],
+        shuffle_seed=1,
+        shuffle_position=0,
+        current_song_uuid="c",
+        queue_index=2,
+    )
+    body = await _bulk(test_client, cookies, ["x", "y"], "next")
+    assert body["queue"] == ["a", "b", "c", "x", "y"]
+    assert body["shuffle_order"] == [2, 3, 4, 0, 1]
+
+
+async def test_a_second_play_next_with_shuffle_on_jumps_ahead_of_the_first(
+    test_client: AsyncClient, regular_user
+):
+    cookies = await login(test_client, regular_user)
+    await _seed(
+        test_client,
+        cookies,
+        queue=["a", "m", "b"],
+        shuffle=True,
+        shuffle_order=[0, 1, 2],
+        shuffle_seed=1,
+        shuffle_position=0,
+        manual_next=["m"],
+        current_song_uuid="a",
+        queue_index=0,
+    )
+    body = await _bulk(test_client, cookies, ["x"], "next")
+    assert body["queue"] == ["a", "x", "m", "b"]
+    assert [body["queue"][i] for i in body["shuffle_order"]] == ["a", "x", "m", "b"]
+
+
+async def test_play_last_on_a_queued_song_moves_it_to_the_end(
+    test_client: AsyncClient, regular_user
+):
+    cookies = await login(test_client, regular_user)
+    await _seed(
+        test_client,
+        cookies,
+        queue=["a", "b", "c", "d"],
+        queue_index=2,
+        current_song_uuid="c",
+        manual_next=["d"],
+    )
+    body = await _bulk(test_client, cookies, ["a", "d"], "last")
+    assert body["queue"] == ["b", "c", "a", "d"]
+    assert body["queue_index"] == 1  # still on "c"
+    assert body["manual_next"] == []
+
+
+async def test_bulk_never_moves_the_song_that_is_playing(
+    test_client: AsyncClient, regular_user
+):
+    cookies = await login(test_client, regular_user)
+    await _seed(
+        test_client, cookies, queue=["a", "b"], queue_index=0, current_song_uuid="a"
+    )
+    body = await _bulk(test_client, cookies, ["a", "x", "x"], "last")
+    assert body["queue"] == ["a", "b", "x"]
+    assert body["queue_index"] == 0
+
+
+async def test_bulk_into_an_empty_queue(test_client: AsyncClient, regular_user):
+    cookies = await login(test_client, regular_user)
+    await _seed(test_client, cookies, queue=[], queue_index=-1)
+    body = await _bulk(test_client, cookies, ["x", "y"], "next")
+    assert body["queue"] == ["x", "y"]
+
+
+async def test_bulk_rejects_a_bad_position_and_too_many_songs(
+    test_client: AsyncClient, regular_user
+):
+    cookies = await login(test_client, regular_user)
+    bad = await test_client.post(
+        PLAYER_QUEUE_BULK,
+        json={"song_ids": ["x"], "position": "middle"},
+        cookies=cookies,
+    )
+    assert bad.status_code == 422
+    many = await test_client.post(
+        PLAYER_QUEUE_BULK,
+        json={"song_ids": [f"s{i}" for i in range(2001)], "position": "last"},
+        cookies=cookies,
+    )
+    assert many.status_code == 422
+
+
+async def test_bulk_requires_auth(test_client: AsyncClient):
+    resp = await test_client.post(
+        PLAYER_QUEUE_BULK, json={"song_ids": ["x"], "position": "last"}
+    )
+    assert resp.status_code == 401
+
+
+async def test_moving_a_song_before_the_shuffle_position_steps_it_back(
+    test_client: AsyncClient, regular_user
+):
+    cookies = await login(test_client, regular_user)
+    await _seed(
+        test_client,
+        cookies,
+        queue=["a", "b", "c"],
+        queue_index=2,
+        shuffle=True,
+        shuffle_order=[0, 2, 1],
+        shuffle_seed=1,
+        shuffle_position=1,
+        current_song_uuid="c",
+    )
+    body = await _bulk(test_client, cookies, ["a"], "last")
+    assert body["queue"] == ["b", "c", "a"]
+    assert body["shuffle_order"] == [1, 0, 2]
+    assert body["shuffle_position"] == 0
+    assert body["queue_index"] == 1

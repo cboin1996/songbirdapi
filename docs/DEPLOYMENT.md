@@ -162,6 +162,16 @@ Do not roll back by re-running the old tag's deploy workflow, and do not run `al
 
 The release adds `songs.artwork_updated_at` and `songs.tagged_at`. Both are additive and nullable, so an older API image keeps running on the migrated database (it ignores the columns), and rolling back needs no `alembic downgrade`. Do not run the old image's `alembic upgrade head`; the database is at a newer revision than that image knows. Deploy order across repos is `songbirdcore` → `songbirdapi` → `songbirdweb`: the web app asks for the versioned artwork route, which only the new API serves.
 
+## Albums and collection sharing: deploy, rollback
+
+- **Back up first** (`/songbird-backup`), then release the API (tag), then the web. The web needs the new routes.
+- **Migrations** `e6dca15b60a0`, `3155a2a9473d`, `383f81162757` run in one `alembic upgrade head`: about 1 s on 2,000 songs; writes to `songs` wait for it.
+- **Never boot the new image before migrating.** Startup `create_all` would create an empty `albums` table and the migration would then fail. Recovery: stop the API, `DROP TABLE albums;` (only while it is empty), run `alembic upgrade head`.
+- **Rolling back the image** needs no downgrade: the old API ignores the new columns, and collection links answer 404. It writes tags without assigning albums, so after rolling forward run `docker-compose run --rm --entrypoint python songbirdapi -m songbirdapi.scripts.assign_albums`.
+- **A downgrade** deletes every album and playlist link and the editor's album picks.
+- **One uvicorn process is assumed**: the 3-zip cap and the iTunes cache are per process.
+- **A proxy in front of `/v1`** should not buffer the zip; the API sends `X-Accel-Buffering: no`.
+
 ## Sessions: deploy, rollback, risks
 
 - **Deploy order: either.** The new web middleware works against the old API (it forwards the rotated cookie only if the API sends one). The new API with the old middleware also works: the old middleware drops the rotated refresh cookie, so the browser keeps presenting the token it already had, which the API treats as a replay or a branch and never as reuse. It costs a few extra branches until web ships, so the release command's API-first order is fine.

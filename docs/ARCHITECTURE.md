@@ -79,7 +79,8 @@ Unhandled exceptions are caught by the `unhandled_exception_handler` registered 
 | `imports.py` | `/import` | Multipart MP3/M4A upload jobs (semaphore-bounded) |
 | `playlists.py` | `/playlists` | User playlists + ordered song membership |
 | `player.py` | `/player` | Per-user persisted queue, shuffle/repeat, current uuid |
-| `share.py` | `/share` | Time-limited unauthenticated share tokens |
+| `albums.py` | `/albums` | Album search, catalog lists, missing tracks (iTunes), add to library |
+| `share.py` | `/share` | Time-limited unauthenticated share links: a song, an album or a playlist; collection zip |
 | `version.py` | (none) | `GET /version` |
 
 ## Background tasks
@@ -90,7 +91,7 @@ Unhandled exceptions are caught by the `unhandled_exception_handler` registered 
 - **Edits** (`routers/edit.py`): `POST /edit/songs/{id}` enqueues an `EditJob` (`pending → processing → done | failed | duplicate`) and runs `editor.apply_edits` in the background. Clients poll `GET /edit/jobs/{job_id}`.
 - **Artwork fetch**: triggered by `PUT /properties` after an iTunes lookup — pulls 600×600 from `**.mzstatic.com` and resizes via Pillow.
 
-The semaphore lives in process memory; multiple workers (e.g. multiple uvicorn replicas) each get their own. Today the API runs as a single uvicorn process.
+The collection zip cap (`share_zip`, 3 at once) and the iTunes lookup cache also live in process memory. The semaphore lives in process memory; multiple workers (e.g. multiple uvicorn replicas) each get their own. Today the API runs as a single uvicorn process.
 
 ## Auth model
 
@@ -157,7 +158,8 @@ All tables live in the `public` schema and are managed by Alembic. The schema is
 | `song_downloads` | `id` PK, `song_id` FK, `user_id` FK, `downloaded_at` | indexed on `downloaded_at` |
 | `user_player_state` | `user_id` PK | persisted queue + index, shuffle order/seed, repeat enum, `manual_next`, current uuid, `queue_sources` JSONB |
 | `user_offline_songs` | (`user_id`, `song_id`) PK | server-side hint of which songs the user wants cached on every device |
-| `song_share_tokens` | `token` PK | time-limited; default 24 h |
+| `albums` | `id` PK, `name`, `artist`, `track_count`, `provider`, `provider_id` | unique by provider ID, else by lower-cased name and artist; `songs.album_id` points here; deleted when its last song goes |
+| `song_share_tokens` | `token` PK | exactly one of `song_id`, `album_id`, `playlist_id`; songs 7 days, collections 1 |
 | `edit_jobs` | `id` PK, `source_song_id` FK, status enum, `result_song_id`, `params` JSONB, `error` | `EditJobStatus`: pending, processing, done, failed, duplicate |
 | `song_edit_drafts` | (`user_id`, `song_id`) PK | autosaved editor params |
 | `import_jobs` | `id` PK, `user_id` FK, `filename`, status enum, `song_id`, `duplicate_of`, `error` | mirrors `EditJobStatus` enum |

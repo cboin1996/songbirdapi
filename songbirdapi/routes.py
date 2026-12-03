@@ -96,6 +96,7 @@ def properties_path(song_id: str) -> str:
 PLAYER_STATE = f"{V1}/player/state"
 PLAYER_QUEUE = f"{V1}/player/queue"
 PLAYER_QUEUE_REORDER = f"{V1}/player/queue/reorder"
+PLAYER_QUEUE_BULK = f"{V1}/player/queue/bulk"
 
 
 def player_queue_song_path(song_id: str) -> str:
@@ -146,6 +147,22 @@ def edit_job_path(job_id: str) -> str:
     return f"{V1}/edit/jobs/{job_id}"
 
 
+# Albums
+ALBUMS = f"{V1}/albums"
+
+
+def album_path(album_id: str) -> str:
+    return f"{ALBUMS}/{album_id}"
+
+
+def album_library_path(album_id: str) -> str:
+    return f"{ALBUMS}/{album_id}/library"
+
+
+def album_missing_path(album_id: str) -> str:
+    return f"{ALBUMS}/{album_id}/missing"
+
+
 # Share
 def share_song_path(song_id: str) -> str:
     return f"{V1}/share/songs/{song_id}"
@@ -159,9 +176,46 @@ def share_download_path(token: str) -> str:
     return f"{V1}/share/{token}/download"
 
 
+def share_album_path(album_id: str) -> str:
+    return f"{V1}/share/albums/{album_id}"
+
+
+def share_playlist_path(playlist_id: str) -> str:
+    return f"{V1}/share/playlists/{playlist_id}"
+
+
+def share_song_download_path(token: str, song_id: str) -> str:
+    """One song through a collection link."""
+    return f"{V1}/share/{token}/songs/{song_id}/download"
+
+
+def share_song_artwork_path(token: str, song_id: str, size: str = "thumb") -> str:
+    return f"{V1}/share/{token}/songs/{song_id}/artwork/{size}"
+
+
+def share_zip_path(token: str) -> str:
+    """The whole collection as one zip."""
+    return f"{V1}/share/{token}/zip"
+
+
+def share_zip_check_path(token: str) -> str:
+    """Whether a zip would start now: 204, 413 too large, 429 busy."""
+    return f"{V1}/share/{token}/zip/check"
+
+
 # Settings
 SETTINGS = f"{V1}/settings"
 
 # Health / Version
 HEALTH = f"{V1}/health"
 VERSION = f"{V1}/version"
+
+
+def share_library_path(token: str) -> str:
+    """Signed in: add a collection link's public songs to your library."""
+    return f"{V1}/share/{token}/library"
+
+
+def share_save_playlist_path(token: str) -> str:
+    """Signed in: copy a playlist link into a playlist of your own."""
+    return f"{V1}/share/{token}/playlist"

@@ -5,14 +5,14 @@ import uuid as _uuid
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from songbirdcore import itunes
 from songbirdcore.models.itunes_api import ItunesApiSongModel
 
 from .. import database
 from ..dependencies import get_current_user, get_db, load_settings
 from ..models import EditJobStatus, Role, Song, User
-from .. import crud
+from .. import albums, crud
 from ..artwork import copy_artwork
 from ..editor import apply_edits, _is_lossless_eligible
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +35,20 @@ class FadeRange(BaseModel):
     type: Literal["in", "out"]
 
 
+class AlbumChoice(BaseModel):
+    """The editor's album pick: an existing album, or a new one by name."""
+
+    id: str | None = Field(default=None, max_length=64)
+    name: str | None = Field(default=None, max_length=500)
+    artist: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def _id_or_name(self):
+        if not self.id and not albums.clean(self.name):
+            raise ValueError("an album pick needs an id or a name")
+        return self
+
+
 class EditParams(BaseModel):
     trim_start: float = Field(default=0.0, ge=0)
     trim_end: float | None = Field(default=None, ge=0)
@@ -44,6 +58,7 @@ class EditParams(BaseModel):
     normalize: bool = Field(default=False)
     cuts: list[CutRange] = Field(default_factory=list)
     properties_overrides: dict | None = None
+    album: AlbumChoice | None = None
 
 
 class EditRequest(BaseModel):
@@ -103,6 +118,7 @@ async def _run_edit_job(
             )
             return
 
+        pinned_album = params.get("album_id")
         prop_overrides = params.get("properties_overrides") or None
         merged_props: dict | None = None
         if prop_overrides:
@@ -141,7 +157,9 @@ async def _run_edit_job(
                 await asyncio.to_thread(_retag_file, dest_path, merged_props)
             async with database.session_scope() as db:
                 if merged_props is not None:
-                    await crud.update_song_properties(db, source_song_id, merged_props)
+                    await crud.update_song_properties(
+                        db, source_song_id, merged_props, album_id=pinned_album
+                    )
                     if source_owner_id == user_id and crud._is_publish_eligible(
                         merged_props, artwork_cached=source_artwork_thumb is not None
                     ):
@@ -190,6 +208,7 @@ async def _run_edit_job(
                     owner_id=user_id,
                 )
                 db.add(new_song)
+                await albums.assign_album(db, new_song, pinned=pinned_album)
                 await db.commit()
 
                 # Remove source from library — it becomes the hidden "last save"
@@ -251,13 +270,32 @@ async def create_edit_job(
             status_code=status.HTTP_404_NOT_FOUND, detail="song not found"
         )
 
-    job = await crud.create_edit_job(db, id, current_user.id, body.params.model_dump())
+    params = body.params.model_dump()
+    choice = body.params.album
+    if choice is not None:
+        # The three album tags are written as a set, from the picked album.
+        if choice.id:
+            album = await albums.visible_album(db, current_user.id, choice.id)
+            if album is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="album not found"
+                )
+            album_tags = albums.tags_for_album(album)
+            params["album_id"] = album.id
+        else:
+            album_tags = albums.tags_for_new_album(choice.name or "", choice.artist)
+        params["properties_overrides"] = {
+            **(params.get("properties_overrides") or {}),
+            **album_tags,
+        }
+
+    job = await crud.create_edit_job(db, id, current_user.id, params)
     background_tasks.add_task(
         _run_edit_job,
         job.id,
         id,
         current_user.id,
-        body.params.model_dump(),
+        params,
         body.overwrite,
         body.as_original,
     )

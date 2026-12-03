@@ -1,0 +1,477 @@
+"""Which album a song is on, decided by the server from the song's tags.
+
+Every place that writes a song's tags calls assign_album before committing, and
+every place that moves a song off an album or deletes a song calls prune_album
+after committing. The migration that backfilled existing songs repeats the key
+rules below in SQL; keep the two in step (the backfill parity test checks it).
+"""
+
+import math
+import re
+import unicodedata
+import uuid
+
+from sqlalchemy import delete, exists, func, literal_column, or_, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .models import Album, Song, UserSong
+
+ITUNES = "itunes"
+
+_VALID_PROVIDER_ID = re.compile(r"^[1-9][0-9]*$")
+# A featured-artist credit at the end of the track artist: "X feat. Y",
+# "X ft. Y", "X featuring Y", or the same inside brackets. It must follow
+# whitespace or an opening bracket, so "Daft Punk" keeps its "ft".
+_FEATURE = re.compile(
+    r"(?:\s+|\s*[(\[]\s*)(?:feat\.?|ft\.?|featuring)\s+.*$", re.IGNORECASE
+)
+
+
+def clean(value) -> str:
+    """Trimmed, NFC-normalised text; '' for anything empty or missing."""
+    if value is None:
+        return ""
+    return unicodedata.normalize("NFC", str(value)).strip()
+
+
+def provider_id_of(properties: dict) -> str | None:
+    """The iTunes album ID, or None when the tag holds no real ID ('' or '0')."""
+    value = clean(properties.get("collectionId"))
+    return value if _VALID_PROVIDER_ID.match(value) else None
+
+
+def album_artist_of(properties: dict) -> str:
+    album_artist = clean(properties.get("collectionArtistName"))
+    if album_artist:
+        return album_artist
+    return clean(_FEATURE.sub("", clean(properties.get("artistName"))))
+
+
+_TRACK_COUNT_DIGITS = re.compile(r"[0-9]{1,4}")
+
+
+def _track_count_of(properties: dict) -> int | None:
+    """A positive whole number up to 9999: a JSON number with no fraction, or a
+    string of digits (trimmed). Anything else is no count."""
+    value = properties.get("trackCount")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        whole = math.isfinite(value) and value == int(value)
+        count = int(value) if whole and value <= 9999 else 0
+    elif isinstance(value, str) and _TRACK_COUNT_DIGITS.fullmatch(value.strip()):
+        count = int(value.strip())
+    else:
+        count = 0
+    return count if count > 0 else None
+
+
+async def _find(db: AsyncSession, provider_id: str | None, name: str, artist: str):
+    """The album's id, locked against deletion until this transaction ends."""
+    stmt = select(Album.id).with_for_update(key_share=True)
+    if provider_id:
+        stmt = stmt.where(Album.provider == ITUNES, Album.provider_id == provider_id)
+    else:
+        stmt = stmt.where(
+            Album.provider.is_(None),
+            func.lower(Album.name) == func.lower(name),
+            func.lower(Album.artist) == func.lower(artist),
+        )
+    return (await db.execute(stmt)).scalar_one_or_none()
+
+
+async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None:
+    """The album these tags put a song on, created if new. None: no album name.
+
+    Two songs of a new album tagged at once both try to insert; the unique
+    indexes let one win and the other reads its row. The row is locked
+    (KEY SHARE) so prune_album can't delete it before this transaction's song
+    points at it. Must run inside the caller's transaction, before its commit.
+    """
+    name = clean(properties.get("collectionName"))
+    if not name:
+        return None
+    provider_id = provider_id_of(properties)
+    artist = album_artist_of(properties)
+    for _ in range(3):
+        found = await _find(db, provider_id, name, artist)
+        if found:
+            return found
+        await db.execute(
+            insert(Album)
+            .values(
+                id=str(uuid.uuid4()),
+                name=name,
+                artist=artist,
+                provider=ITUNES if provider_id else None,
+                provider_id=provider_id,
+                track_count=_track_count_of(properties) if provider_id else None,
+            )
+            .on_conflict_do_nothing()
+        )
+    raise RuntimeError(f"could not find or create album {name!r}")
+
+
+async def assign_album(
+    db: AsyncSession, song: Song, pinned: str | None = None
+) -> str | None:
+    """Point the song at the album its tags name. Returns the album it left.
+
+    `pinned` is an album the editor picked: the song goes on exactly that
+    album while it exists (its tags were written from it, so they name it
+    too, except for an old album whose stored artist the tags can't
+    reproduce). Call before committing the song; call prune_album on the
+    returned id after.
+    """
+    previous = song.album_id
+    chosen = None
+    if pinned:
+        chosen = (
+            await db.execute(
+                select(Album.id)
+                .where(Album.id == pinned)
+                .with_for_update(key_share=True)
+            )
+        ).scalar_one_or_none()
+    song.album_id = chosen or await find_or_create_album(db, song.properties or {})
+    if song.owner_id is None and song.album_id and not chosen:
+        await name_from_public(db, song.album_id, [song])
+    return previous if previous != song.album_id else None
+
+
+async def name_from_public(db: AsyncSession, album_id: str, joined: list[Song]) -> None:
+    """When `joined` are the only public songs on a provider album, the album
+    takes the oldest one's name and artist. A provider album is keyed by its ID
+    alone, so until then whoever tagged first (maybe privately) named it.
+    The caller commits."""
+    if not joined:
+        return
+    others = (
+        select(Song.uuid)
+        .where(
+            Song.album_id == album_id,
+            Song.owner_id.is_(None),
+            Song.uuid.not_in([s.uuid for s in joined]),
+        )
+        .exists()
+    )
+    album = (
+        await db.execute(
+            select(Album).where(Album.id == album_id, Album.provider == ITUNES, ~others)
+        )
+    ).scalar_one_or_none()
+    if album is None:
+        return
+    first = min(joined, key=lambda s: (s.created_at is None, s.created_at, s.uuid))
+    properties = first.properties or {}
+    name = clean(properties.get("collectionName"))
+    if name:
+        album.name, album.artist = name, album_artist_of(properties)
+
+
+def tags_for_album(album: Album) -> dict:
+    """The three album tags, written as a set, that put a song on `album`."""
+    return {
+        "collectionName": album.name,
+        "collectionArtistName": album.artist,
+        "collectionId": album.provider_id or "",
+    }
+
+
+def tags_for_new_album(name: str, artist: str) -> dict:
+    return {
+        "collectionName": clean(name),
+        "collectionArtistName": clean(artist),
+        "collectionId": "",
+    }
+
+
+def _visible_to(user_id: str):
+    """An album is visible with a public song on it, or a song in the user's library."""
+    in_library = exists().where(
+        UserSong.song_id == Song.uuid, UserSong.user_id == user_id
+    )
+    return exists().where(
+        Song.album_id == Album.id, or_(Song.owner_id.is_(None), in_library)
+    )
+
+
+async def visible_album(db: AsyncSession, user_id: str, album_id: str) -> Album | None:
+    result = await db.execute(
+        select(Album).where(Album.id == album_id, _visible_to(user_id))
+    )
+    return result.scalar_one_or_none()
+
+
+def _like_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+# Matches the trigram index's expression exactly, so the planner can use it.
+_SEARCH_TEXT = Album.name.op("||")(literal_column("' '")).op("||")(Album.artist)
+
+
+async def search_visible(
+    db: AsyncSession, user_id: str, query: str, limit: int, offset: int
+) -> tuple[list[Album], bool]:
+    """Visible albums whose "name artist" contains the query, by name.
+
+    Returns one page and whether more follow.
+    """
+    stmt = select(Album).where(_visible_to(user_id))
+    q = clean(query)
+    if q:
+        stmt = stmt.where(_SEARCH_TEXT.ilike(f"%{_like_escape(q)}%", escape="\\"))
+    stmt = (
+        stmt.order_by(func.lower(Album.name), func.lower(Album.artist), Album.id)
+        .offset(offset)
+        .limit(limit + 1)
+    )
+    rows = list((await db.execute(stmt)).scalars().all())
+    return rows[:limit], len(rows) > limit
+
+
+async def match_visible(
+    db: AsyncSession, user_id: str, wanted: list[tuple[str, str, str]]
+) -> dict[str, str]:
+    """Which store albums are on songbird: (provider_id, name, artist) each,
+    answered as {provider_id: album id} for those you can see. By iTunes ID,
+    else by name and artist ignoring case, among albums with no ID. One query."""
+    if not wanted:
+        return {}
+    rows = (
+        (
+            await db.execute(
+                select(Album)
+                .where(
+                    _visible_to(user_id),
+                    or_(
+                        Album.provider_id.in_([pid for pid, _, _ in wanted]),
+                        func.lower(Album.name).in_(
+                            [clean(name).lower() for _, name, _ in wanted]
+                        ),
+                    ),
+                )
+                .order_by(Album.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_id = {a.provider_id: a.id for a in rows if a.provider == ITUNES}
+    by_name: dict[tuple[str, str], str] = {}
+    for a in rows:
+        if a.provider is None:
+            by_name.setdefault((a.name.lower(), a.artist.lower()), a.id)
+    found = {}
+    for pid, name, artist in wanted:
+        album_id = by_id.get(pid) or by_name.get(
+            (clean(name).lower(), clean(artist).lower())
+        )
+        if album_id:
+            found[pid] = album_id
+    return found
+
+
+def same_name(a: Album, name: str, artist: str) -> bool:
+    return (
+        clean(name).lower() == a.name.lower()
+        and clean(artist).lower() == a.artist.lower()
+    )
+
+
+async def prune_album(db: AsyncSession, album_id: str | None) -> None:
+    """Delete the album if no song points at it any more. Commits.
+
+    Counts every song, including ones in no library (the editor's hidden
+    copies), so an album is never deleted while a row still references it.
+    The row lock waits for any transaction that just assigned a song to the
+    album; the delete then runs with a fresh snapshot that sees that song.
+    """
+    if not album_id:
+        return
+    locked = await db.execute(
+        select(Album.id).where(Album.id == album_id).with_for_update()
+    )
+    if locked.scalar_one_or_none() is None:
+        await db.commit()
+        return
+    await db.execute(
+        delete(Album).where(
+            Album.id == album_id,
+            ~exists().where(Song.album_id == album_id),
+        )
+    )
+    await db.commit()
+
+
+# --- the catalog list: what album search and an opened search result show ---------
+
+
+def _int(value, default: int) -> int:
+    try:
+        return int(str(value).split("/")[0])
+    except (TypeError, ValueError):
+        return default
+
+
+def _track_key(song: Song) -> tuple:
+    """Disc, then track, with untagged tracks last by title (as the web sorts)."""
+    p = song.properties or {}
+    track = _int(p.get("trackNumber"), 0)
+    return (
+        _int(p.get("discNumber"), 1),
+        0 if track > 0 else 1,
+        track,
+        clean(p.get("trackName")).lower(),
+        song.uuid,
+    )
+
+
+def _root(song: Song) -> str:
+    return song.root_song_id or song.uuid
+
+
+async def catalog_lists(
+    db: AsyncSession, user_id: str, album_ids: list[str]
+) -> dict[str, list[tuple[Song, bool]]]:
+    """Each album's catalog list as (song, in the caller's library).
+
+    1. the caller's library songs on the album;
+    2. then public songs not in their library, skipping one when their library
+       holds an edit of it (same root); the editor's hidden copies are never
+       public, so they never show;
+    3. public duplicates (an original and a published edit) collapse to one per
+       (disc, track, lower-cased name), keeping the oldest.
+
+    Two queries for any number of albums.
+    """
+    if not album_ids:
+        return {}
+    mine = (
+        select(UserSong.song_id)
+        .where(UserSong.song_id == Song.uuid, UserSong.user_id == user_id)
+        .exists()
+    )
+    rows = (
+        await db.execute(
+            select(Song, mine.label("in_library")).where(
+                Song.album_id.in_(album_ids), or_(Song.owner_id.is_(None), mine)
+            )
+        )
+    ).all()
+    public_roots = {_root(s) for s, had in rows if not had}
+    had_roots: set[str] = set()
+    if public_roots:
+        root = func.coalesce(Song.root_song_id, Song.uuid)
+        had_roots = set(
+            (
+                await db.execute(
+                    select(root)
+                    .join(UserSong, UserSong.song_id == Song.uuid)
+                    .where(UserSong.user_id == user_id, root.in_(public_roots))
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    by_album: dict[str, list[tuple[Song, bool]]] = {}
+    for s, had in rows:
+        by_album.setdefault(s.album_id, []).append((s, had))
+    lists: dict[str, list[tuple[Song, bool]]] = {}
+    for album_id in album_ids:
+        on_album = by_album.get(album_id, [])
+        library = sorted((s for s, had in on_album if had), key=_track_key)
+        public = [s for s, had in on_album if not had and _root(s) not in had_roots]
+        lists[album_id] = [(s, True) for s in library] + [
+            (s, False) for s in _collapse(public)
+        ]
+    return lists
+
+
+def _collapse(public: list[Song]) -> list[Song]:
+    """One song per (disc, track, lower-cased name), the oldest, in track order."""
+    kept: dict[tuple, Song] = {}
+    for s in sorted(public, key=lambda s: (s.created_at, s.uuid)):
+        kept.setdefault(_number_and_name(s.properties or {}), s)
+    return sorted(kept.values(), key=_track_key)
+
+
+async def public_songs(db: AsyncSession, album_id: str) -> list[Song]:
+    """What an album share link holds: every public song on it, duplicates collapsed."""
+    rows = await db.execute(
+        select(Song).where(Song.album_id == album_id, Song.owner_id.is_(None))
+    )
+    return _collapse(list(rows.scalars().all()))
+
+
+async def add_songs_to_library(
+    db: AsyncSession, user_id: str, song_ids: list[str]
+) -> int:
+    """Adds the songs the user doesn't have yet; returns how many were new.
+    The caller commits."""
+    if not song_ids:
+        return 0
+    result = await db.execute(
+        insert(UserSong)
+        .values([{"user_id": user_id, "song_id": sid} for sid in song_ids])
+        .on_conflict_do_nothing()
+        .returning(UserSong.song_id)
+    )
+    return len(result.all())
+
+
+async def add_to_library(db: AsyncSession, user_id: str, album_id: str) -> int:
+    """Adds the album's catalog songs the caller doesn't have. Returns how many."""
+    listed = (await catalog_lists(db, user_id, [album_id]))[album_id]
+    added = await add_songs_to_library(
+        db, user_id, [s.uuid for s, had in listed if not had]
+    )
+    await db.commit()
+    return added
+
+
+def _number_and_name(p: dict) -> tuple[int, int, str]:
+    return (
+        _int(p.get("discNumber"), 1),
+        _int(p.get("trackNumber"), 0),
+        clean(p.get("trackName")).lower(),
+    )
+
+
+def missing_tracks(provider_tracks: list[dict], catalog: list[Song]) -> list[dict]:
+    """Provider tracks no catalog song stands for.
+
+    A track is there when a catalog song has its (disc, track); when either
+    side's track number is 0, a song with the same trimmed, lower-cased name.
+    """
+    have = [_number_and_name(s.properties or {}) for s in catalog]
+    numbered = {(d, t) for d, t, _ in have if t > 0}
+    names_any = {n for _, _, n in have}
+    names_unnumbered = {n for _, t, n in have if t == 0}
+    missing = []
+    for track in provider_tracks:
+        disc, number, name = _number_and_name(track)
+        if number > 0 and (disc, number) in numbered:
+            continue
+        if number == 0 and name in names_any:
+            continue
+        if number > 0 and name in names_unnumbered:
+            continue
+        missing.append(track)
+    return missing
+
+
+async def set_track_count(db: AsyncSession, album: Album, count: int | None) -> None:
+    """The provider's count wins over the tags'. Commits when it changes."""
+    if count and album.track_count != count:
+        album.track_count = count
+        await db.commit()
+
+
+async def get_album(db: AsyncSession, album_id: str) -> Album | None:
+    return (
+        await db.execute(select(Album).where(Album.id == album_id))
+    ).scalar_one_or_none()

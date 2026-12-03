@@ -196,3 +196,72 @@ async def test_get_itunes_returns_list(test_client: AsyncClient, regular_user):
     assert resp.status_code in (200, 500, 502, 503)
     if resp.status_code == 200:
         assert isinstance(resp.json(), list)
+
+
+async def test_song_search_takes_a_limit_for_show_more(
+    test_client: AsyncClient, regular_user
+):
+    import uuid as _uuid
+
+    from songbirdapi import crud
+    from songbirdapi.models import Song
+
+    from .conftest import _TestingSession
+
+    word = _uuid.uuid4().hex[:10]
+    ids = []
+    async with _TestingSession() as db:
+        for n in range(3):
+            song = Song(
+                uuid=str(_uuid.uuid4()),
+                url=f"https://example.com/{word}-{n}",
+                file_path=f"/tmp/{word}-{n}.mp3",
+                properties={**_VALID_PROPERTIES, "trackName": f"{word} {n}"},
+            )
+            await crud.insert_song(db, song)
+            ids.append(song.uuid)
+    try:
+        cookies = await login(test_client, regular_user)
+        two = await test_client.get(
+            PROPERTIES, params={"query": word, "limit": 2}, cookies=cookies
+        )
+        assert two.status_code == 200
+        assert len(two.json()) == 2
+        more = await test_client.get(
+            PROPERTIES, params={"query": word, "limit": 12}, cookies=cookies
+        )
+        # The first page is a prefix of the larger one: show more only appends.
+        assert [r["uuid"] for r in more.json()][:2] == [r["uuid"] for r in two.json()]
+        assert len(more.json()) == 3
+        too_many = await test_client.get(
+            PROPERTIES, params={"query": word, "limit": 201}, cookies=cookies
+        )
+        assert too_many.status_code == 422
+    finally:
+        async with _TestingSession() as db:
+            for song_id in ids:
+                await crud.delete_song(db, song_id)
+
+
+async def test_itunes_limit_goes_up_to_200(
+    test_client: AsyncClient, regular_user, monkeypatch
+):
+    from songbirdapi.routers import properties
+
+    seen = {}
+
+    def fake(**kwargs):
+        seen.update(kwargs)
+        return []
+
+    monkeypatch.setattr(properties.itunes, "query_api", fake)
+    cookies = await login(test_client, regular_user)
+    ok = await test_client.get(
+        PROPERTIES_ITUNES, params={"query": "x", "limit": 200}, cookies=cookies
+    )
+    assert ok.status_code == 200
+    assert seen["limit"] == 200
+    over = await test_client.get(
+        PROPERTIES_ITUNES, params={"query": "x", "limit": 201}, cookies=cookies
+    )
+    assert over.status_code == 422

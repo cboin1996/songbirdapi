@@ -588,7 +588,7 @@ async def test_bulk_per_song_sources_override_the_shared_one(
     assert body["queue_sources"]["y"] == own
 
 
-async def test_bulk_next_goes_after_the_current_song_and_earlier_play_nexts(
+async def test_bulk_next_goes_straight_after_the_current_song(
     test_client: AsyncClient, regular_user
 ):
     cookies = await login(test_client, regular_user)
@@ -601,8 +601,8 @@ async def test_bulk_next_goes_after_the_current_song_and_earlier_play_nexts(
         current_song_uuid="a",
     )
     body = await _bulk(test_client, cookies, ["x", "y"], "next")
-    assert body["queue"] == ["a", "m", "x", "y", "b", "c"]
-    assert body["manual_next"] == ["m", "x", "y"]
+    assert body["queue"] == ["a", "x", "y", "m", "b", "c"]
+    assert body["manual_next"] == ["x", "y", "m"]
     assert body["queue_index"] == 0
 
 
@@ -645,7 +645,7 @@ async def test_play_next_with_shuffle_on_plays_right_after_the_current_song(
     assert body["shuffle_order"] == [2, 3, 4, 0, 1]
 
 
-async def test_a_second_play_next_with_shuffle_on_lands_behind_the_first(
+async def test_a_second_play_next_with_shuffle_on_jumps_ahead_of_the_first(
     test_client: AsyncClient, regular_user
 ):
     cookies = await login(test_client, regular_user)
@@ -662,8 +662,8 @@ async def test_a_second_play_next_with_shuffle_on_lands_behind_the_first(
         queue_index=0,
     )
     body = await _bulk(test_client, cookies, ["x"], "next")
-    assert body["queue"] == ["a", "m", "x", "b"]
-    assert [body["queue"][i] for i in body["shuffle_order"]] == ["a", "m", "x", "b"]
+    assert body["queue"] == ["a", "x", "m", "b"]
+    assert [body["queue"][i] for i in body["shuffle_order"]] == ["a", "x", "m", "b"]
 
 
 async def test_play_last_on_a_queued_song_moves_it_to_the_end(

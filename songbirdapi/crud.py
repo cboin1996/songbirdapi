@@ -1138,7 +1138,7 @@ async def queue_bulk_insert(
     """Queue many songs at once, "next" or "last", in one locked transaction.
 
     "next" puts them, in order, after the current song and any earlier "play
-    next" songs (and right after the current shuffle position); "last" appends
+    next" songs (in the shuffle order too); "last" appends
     them to the queue and the end of the shuffle order. A song already queued
     moves; the song playing now is never moved. Matches the web player.
     """
@@ -1184,7 +1184,7 @@ async def queue_bulk_insert(
             queue.insert(at, song_id)
             if shuffled:
                 order = [i + 1 if i >= at else i for i in order]
-                order.insert((state.shuffle_position or 0) + 1 + k, at)
+                order.insert((state.shuffle_position or 0) + 1 + len(manual) + k, at)
         state.manual_next = manual + ids
     state.queue = queue
     if shuffled:

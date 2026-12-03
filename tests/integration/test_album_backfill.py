@@ -197,12 +197,35 @@ def _fixtures(tag: str) -> list[tuple[str, dict]]:
             "g2",
             {"collectionName": f"Café {tag}", "collectionId": "", "artistName": "Ens"},
         ),
+        # An iTunes twin: where parity ends. The backfill keeps the two apart;
+        # live assignment turns the plain album into the iTunes one.
+        (
+            "t1",
+            {"collectionName": f"Twin {tag}", "collectionId": "", "artistName": "T"},
+        ),
+        (
+            "t2",
+            {
+                "collectionName": f"Twin {tag}",
+                "collectionId": str(int(itunes_id) + 5),
+                "artistName": "T",
+                "trackCount": 5,
+            },
+        ),
     ]
 
 
-def _expected(tag: str) -> dict[frozenset, tuple]:
-    """Each album as (name, artist, track_count), keyed by the songs on it."""
-    return {
+def _expected(tag: str, live: bool = False) -> dict[frozenset, tuple]:
+    """Each album as (name, artist, track_count), keyed by the songs on it.
+    `live`: as live assignment groups them, which joins iTunes twins."""
+    if live:
+        twins = {frozenset({"t1", "t2"}): (f"Twin {tag}", "T", 5)}
+    else:
+        twins = {
+            frozenset({"t1"}): (f"Twin {tag}", "T", None),
+            frozenset({"t2"}): (f"Twin {tag}", "T", 5),
+        }
+    return twins | {
         frozenset({"a1", "a2"}): (f"Abbey Road {tag}", "The Beatles", 17),
         frozenset({"b1", "b2"}): (f"Bootleg {tag}", "The Band", None),
         frozenset({"c1", "c2", "c3"}): (f"Collab {tag}", "Drake", None),
@@ -324,8 +347,7 @@ async def test_upgrade_puts_existing_songs_on_albums(scratch_db):
 
 async def test_live_assignment_groups_like_the_backfill(test_client):
     # Parity holds for songs with no iTunes album of the same name. Where there
-    # is one, live assignment now joins it and the backfill did not; see
-    # "joining iTunes albums by name" in test_albums.py.
+    # is one (the "t" songs), live assignment joins it and the backfill did not.
     tag = str(uuid.uuid4())
     made: list[tuple[str, str]] = []
     async with _TestingSession() as db:
@@ -355,7 +377,7 @@ async def test_live_assignment_groups_like_the_backfill(test_client):
                         album.track_count if album else None,
                     )
                 )
-        assert _grouping(rows) == _expected(tag)
+        assert _grouping(rows) == _expected(tag, live=True)
     finally:
         async with _TestingSession() as db:
             for _, song_id in made:

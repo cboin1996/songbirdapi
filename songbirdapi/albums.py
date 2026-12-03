@@ -14,9 +14,10 @@ import unicodedata
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import delete, exists, func, literal_column, or_, select, update
+from sqlalchemy import delete, event, exists, func, literal_column, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from . import database
 from .file_tags import write_album_tags
@@ -33,11 +34,20 @@ _FEATURE = re.compile(
 )
 
 
+# Joiners stay: emoji sequences and Persian words need them.
+_KEPT_FORMAT = {"\u200c", "\u200d"}
+
+
 def clean(value) -> str:
-    """Trimmed, NFC-normalised text; '' for anything empty or missing."""
+    """Trimmed, NFC-normalised text without invisible format characters
+    (direction overrides, zero-width spaces); '' for anything empty or missing."""
     if value is None:
         return ""
-    return unicodedata.normalize("NFC", str(value)).strip()
+    text = unicodedata.normalize("NFC", str(value))
+    text = "".join(
+        c for c in text if c in _KEPT_FORMAT or unicodedata.category(c) != "Cf"
+    )
+    return text.strip()
 
 
 def provider_id_of(properties: dict) -> str | None:
@@ -46,7 +56,7 @@ def provider_id_of(properties: dict) -> str | None:
     return value if _VALID_PROVIDER_ID.match(value) else None
 
 
-_EP_SUFFIX = re.compile(r"\s*-\s*(?:ep|single)$")
+_EP_SUFFIX = re.compile(r"\s*[-\u2013\u2014]\s*(?:ep|single)$")
 _LEADING_THE = re.compile(r"^the\s+")
 
 
@@ -57,7 +67,7 @@ def _key_part(text: str) -> str:
     makes a different letter. A part with no letters or digits at all (an
     album called "+") is kept as written, so such names stay apart.
     """
-    written = clean(text).lower()
+    written = clean(text).casefold()
     kept: list[str] = []
     base = ""
     for char in unicodedata.normalize("NFKD", written):
@@ -76,7 +86,9 @@ def _key_part(text: str) -> str:
 def match_key(name: str, artist: str) -> str:
     """What two spellings of one album share. Edition words stay in it, so a
     deluxe edition is another album. The albums migration holds a frozen copy."""
-    title = _EP_SUFFIX.sub("", clean(name).lower())
+    written = clean(name).casefold()
+    # "- EP" alone is the title, not a suffix.
+    title = _EP_SUFFIX.sub("", written) or written
     return f"{_key_part(title)}\x1f{_key_part(artist)}"
 
 
@@ -160,22 +172,49 @@ async def _locked(db: AsyncSession, album_id: str) -> Album | None:
     return result.scalar_one_or_none()
 
 
-async def _merged_itunes(db: AsyncSession, provider_id: str) -> str | None:
-    """Where the songs of a merged-away iTunes album now go."""
+def _seen_by(owner_id: str | None):
+    """The albums a song's owner may join or take over: for a public song
+    (no owner), those with a public song; otherwise those its owner can see."""
+    if owner_id is None:
+        return exists().where(Song.album_id == Album.id, Song.owner_id.is_(None))
+    return _visible_to(owner_id)
+
+
+async def _merged(db: AsyncSession, where, owner_id: str | None) -> str | None:
+    """The survivor of the latest merge record matching `where`, locked, if the
+    song's owner can see it; None otherwise (the song gets an album of its own)."""
     merged = await db.execute(
         select(AlbumMerge.merged_id)
-        .where(
-            AlbumMerge.merged_provider == ITUNES,
-            AlbumMerge.merged_provider_id == provider_id,
-        )
+        .where(where)
         .order_by(AlbumMerge.merged_at.desc())
         .limit(1)
     )
     merged_id = merged.scalar_one_or_none()
     if merged_id is None:
         return None
-    album = await _locked(db, await resolve_id(db, merged_id))
-    return album.id if album else None
+    survivor = await _locked(db, await resolve_id(db, merged_id))
+    if survivor is None:
+        return None
+    seen = await db.execute(
+        select(Album.id).where(Album.id == survivor.id, _seen_by(owner_id))
+    )
+    return survivor.id if seen.scalar_one_or_none() else None
+
+
+async def _merged_itunes(
+    db: AsyncSession, provider_id: str, owner_id: str | None
+) -> str | None:
+    """Where the songs of a merged-away iTunes album now go."""
+    where = (AlbumMerge.merged_provider == ITUNES) & (
+        AlbumMerge.merged_provider_id == provider_id
+    )
+    return await _merged(db, where, owner_id)
+
+
+async def _merged_key(db: AsyncSession, key: str, owner_id: str | None) -> str | None:
+    """Where songs spelled like a merged-away album now go, so a merge also
+    catches the spelling it removed."""
+    return await _merged(db, AlbumMerge.merged_match_key == key, owner_id)
 
 
 async def lock_key(db: AsyncSession, key: str) -> None:
@@ -184,15 +223,20 @@ async def lock_key(db: AsyncSession, key: str) -> None:
 
 
 async def _promote(
-    db: AsyncSession, provider_id: str, name: str, artist: str, count: int | None
+    db: AsyncSession,
+    provider_id: str,
+    key: str,
+    count: int | None,
+    owner_id: str | None,
 ) -> str | None:
-    """The plain album with these names becomes the iTunes album, keeping its
-    songs, so tagging one of them from iTunes makes no twin. The oldest, if
-    several. Held under the key's lock."""
+    """The plain album with this key becomes the iTunes album, keeping its
+    songs and its name, so tagging one of them from iTunes makes no twin. Only
+    one the song's owner can see: nobody takes over another's private album.
+    The oldest, if several. Held under the key's lock."""
     album = (
         await db.execute(
             select(Album)
-            .where(Album.provider.is_(None), Album.match_key == match_key(name, artist))
+            .where(Album.provider.is_(None), Album.match_key == key, _seen_by(owner_id))
             .order_by(Album.created_at, Album.id)
             .limit(1)
             .with_for_update()
@@ -201,7 +245,6 @@ async def _promote(
     if album is None:
         return None
     album.provider, album.provider_id, album.track_count = ITUNES, provider_id, count
-    set_names(album, name, artist)
     return album.id
 
 
@@ -211,16 +254,12 @@ async def _itunes_by_key(db: AsyncSession, song: Song) -> Album | None:
     so nobody's private album names or numbers another's."""
     properties = song.properties or {}
     name = clean(properties.get("collectionName"))
-    if song.owner_id is None:
-        visible = exists().where(Song.album_id == Album.id, Song.owner_id.is_(None))
-    else:
-        visible = _visible_to(song.owner_id)
     result = await db.execute(
         select(Album)
         .where(
             Album.provider == ITUNES,
             Album.match_key == match_key(name, album_artist_of(properties)),
-            visible,
+            _seen_by(song.owner_id),
         )
         .order_by(Album.created_at, Album.id)
         .limit(1)
@@ -229,8 +268,12 @@ async def _itunes_by_key(db: AsyncSession, song: Song) -> Album | None:
     return result.scalar_one_or_none()
 
 
-async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None:
+async def find_or_create_album(
+    db: AsyncSession, properties: dict, owner_id: str | None = None
+) -> str | None:
     """The album these tags put a song on, created if new. None: no album name.
+    `owner_id` is the song's owner (None: a public song); it limits which
+    albums the song may take over or follow a merge to.
 
     Two songs of a new album tagged at once: the lock on its key lets one
     create it while the other waits, then finds it. The row is locked
@@ -254,13 +297,17 @@ async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None
         if found:
             return found
         if provider_id:
-            survivor = await _merged_itunes(db, provider_id)
+            survivor = await _merged_itunes(db, provider_id, owner_id)
             if survivor:
                 return survivor
-            promoted = await _promote(db, provider_id, name, artist, track_count)
+            promoted = await _promote(db, provider_id, key, track_count, owner_id)
             if promoted:
                 return promoted
-        await db.execute(
+        else:
+            survivor = await _merged_key(db, key, owner_id)
+            if survivor:
+                return survivor
+        inserted = await db.execute(
             insert(Album)
             .values(
                 id=str(uuid.uuid4()),
@@ -272,8 +319,36 @@ async def find_or_create_album(db: AsyncSession, properties: dict) -> str | None
                 track_count=track_count,
             )
             .on_conflict_do_nothing()
+            .returning(Album.id)
         )
+        if inserted.scalar_one_or_none() is None and not provider_id:
+            stale = await _rekey_same_name(db, name, artist, key)
+            if stale:
+                return stale
     raise RuntimeError(f"could not find or create album {name!r}")
+
+
+async def _rekey_same_name(
+    db: AsyncSession, name: str, artist: str, key: str
+) -> str | None:
+    """The plain album the exact-name index says already exists, its key
+    brought up to date. An older API writes albums with no key (''), and an
+    album the key lookup can't see would otherwise block every insert."""
+    album = (
+        await db.execute(
+            select(Album)
+            .where(
+                Album.provider.is_(None),
+                func.lower(Album.name) == name.lower(),
+                func.lower(Album.artist) == artist.lower(),
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if album is None:
+        return None
+    album.match_key = key
+    return album.id
 
 
 async def _join_itunes(db: AsyncSession, song: Song) -> str | None:
@@ -284,17 +359,21 @@ async def _join_itunes(db: AsyncSession, song: Song) -> str | None:
     name = clean(properties.get("collectionName"))
     if not name or provider_id_of(properties):
         return None
-    await lock_key(db, match_key(name, album_artist_of(properties)))
+    # Found: its row lock holds it. Missed: wait out anyone making it now.
     album = await _itunes_by_key(db, song)
     if album is None:
+        await lock_key(db, match_key(name, album_artist_of(properties)))
+        album = await _itunes_by_key(db, song)
+    if album is None:
         return None
-    await _stamp(song, album)
+    _stamp(db, song, album)
     return album.id
 
 
-async def _stamp(song: Song, album: Album) -> None:
+def _stamp(db: AsyncSession, song: Song, album: Album) -> None:
     """Write the album's tags on the song, so later edits keep it there. The
-    file gets the name and artist; it has no place for the iTunes id."""
+    file gets the name and artist (it has no place for the iTunes id) once the
+    transaction commits: not under the locks, and not at all on a rollback."""
     before = song.properties or {}
     after = {**before, **tags_for_album(album)}
     song.properties = after
@@ -303,9 +382,58 @@ async def _stamp(song: Song, album: Album) -> None:
         for k in ("collectionName", "collectionArtistName")
     )
     if renamed and song.file_path:
-        await asyncio.to_thread(
-            write_album_tags, song.file_path, album.name, album.artist
+        writes = db.sync_session.info.setdefault(_FILE_WRITES, [])
+        writes.append((song.file_path, album.name, album.artist))
+
+
+# Album tags owed to files by a transaction, written when it commits.
+_FILE_WRITES = "album_file_writes"
+_writing: set[asyncio.Task] = set()
+
+
+@event.listens_for(Session, "after_commit")
+def _write_after_commit(session: Session) -> None:
+    owed = session.info.pop(_FILE_WRITES, None)
+    if owed:
+        task = asyncio.get_running_loop().create_task(
+            _write_files(owed, "albums/stamp")
         )
+        _writing.add(task)
+        task.add_done_callback(_writing.discard)
+
+
+@event.listens_for(Session, "after_rollback")
+def _forget_after_rollback(session: Session) -> None:
+    session.info.pop(_FILE_WRITES, None)
+
+
+async def file_writes_done() -> None:
+    """Wait for album tags owed to files (tests, and shutdown)."""
+    while _writing:
+        await asyncio.gather(*list(_writing), return_exceptions=True)
+
+
+async def _write_files(owed: list[tuple[str, str, str]], where: str) -> list[str]:
+    """Write (file, album, album artist) into each file. Returns the files that
+    couldn't be written, each also put in the error log."""
+    failed = [
+        path
+        for path, name, artist in owed
+        if not await asyncio.to_thread(write_album_tags, path, name, artist)
+    ]
+    if failed:
+        async with database.session_scope() as db:
+            for path in failed:
+                db.add(
+                    ErrorLog(
+                        id=str(uuid.uuid4()),
+                        level="error",
+                        path=where,
+                        message=f"could not write album tags to {path}",
+                    )
+                )
+            await db.commit()
+    return failed
 
 
 async def assign_album(
@@ -342,20 +470,28 @@ async def _resolve(
         survivor = await resolve_id(db, pinned)
         album = await _locked(db, survivor) if survivor != pinned else None
         if album:
-            await _stamp(song, album)
+            _stamp(db, song, album)
             return album.id, album.id
     joined = await _join_itunes(db, song)
     if joined:
         return joined, None
     properties = song.properties or {}
-    album_id = await find_or_create_album(db, properties)
-    wanted = provider_id_of(properties)
-    if wanted and album_id:
+    album_id = await find_or_create_album(db, properties, song.owner_id)
+    if album_id:
         album = await _locked(db, album_id)
-        # Its iTunes album was merged into this one.
-        if album.provider_id != wanted:
-            await _stamp(song, album)
+        # It was merged into this one: the song takes the survivor's tags.
+        if album and _merged_from(properties, album):
+            _stamp(db, song, album)
     return album_id, None
+
+
+def _merged_from(properties: dict, album: Album) -> bool:
+    """The song's tags name another album than the one it landed on."""
+    wanted = provider_id_of(properties)
+    if wanted:
+        return album.provider_id != wanted
+    name = clean(properties.get("collectionName"))
+    return album.match_key != match_key(name, album_artist_of(properties))
 
 
 async def name_from_public(db: AsyncSession, album_id: str, joined: list[Song]) -> None:
@@ -567,6 +703,13 @@ class Merged:
     share_links: int
 
 
+def check_pair(merged_id: str, survivor_id: str) -> str | None:
+    """Why this pair can't be merged, before looking at the albums; None if it may."""
+    if merged_id == survivor_id:
+        return "an album can't be merged into itself"
+    return None
+
+
 async def merge(
     db: AsyncSession, merged_id: str, survivor_id: str, user_id: str | None
 ) -> Merged:
@@ -574,17 +717,26 @@ async def merge(
 
     The songs' files still name the old album: call retag_files after.
     """
-    if merged_id == survivor_id:
-        raise MergeRefused("an album can't be merged into itself")
+    refusal = check_pair(merged_id, survivor_id)
+    if refusal:
+        raise MergeRefused(refusal)
     both = Album.id.in_([merged_id, survivor_id])
-    keys = (await db.execute(select(Album.match_key).where(both))).scalars().all()
-    # Keys in order, then rows by id: the order assignment locks in too.
-    for key in sorted(set(keys)):
-        await lock_key(db, key)
-    rows = await db.execute(
-        select(Album).where(both).order_by(Album.id).with_for_update()
-    )
-    found = {a.id: a for a in rows.scalars().all()}
+    # Keys in order, then rows by id: the order assignment locks in too. A
+    # rename between reading the keys and locking the rows means the wrong key
+    # is held: let go and start again.
+    for _ in range(3):
+        keys = set((await db.execute(select(Album.match_key).where(both))).scalars())
+        for key in sorted(keys):
+            await lock_key(db, key)
+        rows = await db.execute(
+            select(Album).where(both).order_by(Album.id).with_for_update()
+        )
+        found = {a.id: a for a in rows.scalars().all()}
+        if {a.match_key for a in found.values()} <= keys:
+            break
+        await db.rollback()
+    else:
+        raise RuntimeError("album names kept changing during the merge")
     if len(found) != 2:
         raise AlbumGone("album not found")
     gone, survivor = found[merged_id], found[survivor_id]
@@ -620,9 +772,17 @@ async def merge(
             merged_artist=gone.artist,
             merged_provider=gone.provider,
             merged_provider_id=gone.provider_id,
+            merged_match_key=gone.match_key,
             survivor_id=survivor.id,
             merged_by=user_id,
         )
+    )
+    # Earlier merges into the one going away now point at the survivor, so an
+    # old id is always one step from its album.
+    await db.execute(
+        update(AlbumMerge)
+        .where(AlbumMerge.survivor_id == gone.id)
+        .values(survivor_id=survivor.id)
     )
     await db.flush()
     await db.execute(delete(Album).where(Album.id == gone.id))
@@ -645,23 +805,10 @@ async def retag_files(song_ids: list[str]) -> list[str]:
         rows = await db.execute(
             select(Song.file_path, Album.name, Album.artist)
             .join(Album, Album.id == Song.album_id)
-            .where(Song.uuid.in_(song_ids))
+            .where(Song.uuid.in_(song_ids), Song.file_path.is_not(None))
         )
-        failed = []
-        for path, name, artist in rows.all():
-            if not await asyncio.to_thread(write_album_tags, path, name, artist):
-                failed.append(path)
-        for path in failed:
-            db.add(
-                ErrorLog(
-                    id=str(uuid.uuid4()),
-                    level="error",
-                    path="albums/merge",
-                    message=f"could not write album tags to {path}",
-                )
-            )
-        await db.commit()
-        return failed
+        owed = [tuple(row) for row in rows.all()]
+    return await _write_files(owed, "albums/merge")
 
 
 # --- the catalog list: what album search and an opened search result show ---------

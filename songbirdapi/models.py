@@ -259,6 +259,8 @@ class AlbumMerge(Base):
     merged_artist: Mapped[str] = mapped_column(Text, nullable=False)
     merged_provider: Mapped[str | None] = mapped_column(Text, nullable=True)
     merged_provider_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Songs still spelled like the merged album follow it to the survivor.
+    merged_match_key: Mapped[str] = mapped_column(Text, nullable=False)
     survivor_id: Mapped[str] = mapped_column(Text, nullable=False)
     # None for the one-off script, and when that admin is deleted.
     merged_by: Mapped[str | None] = mapped_column(
@@ -270,6 +272,7 @@ class AlbumMerge(Base):
 
     __table_args__ = (
         Index("ix_album_merges_provider", "merged_provider", "merged_provider_id"),
+        Index("ix_album_merges_match_key", "merged_match_key"),
     )
 
 

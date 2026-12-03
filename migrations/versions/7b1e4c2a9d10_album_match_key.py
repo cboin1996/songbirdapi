@@ -23,16 +23,23 @@ down_revision: Union[str, Sequence[str], None] = "383f81162757"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
-_EP_SUFFIX = re.compile(r"\s*-\s*(?:ep|single)$")
+_EP_SUFFIX = re.compile(r"\s*[-\u2013\u2014]\s*(?:ep|single)$")
 _LEADING_THE = re.compile(r"^the\s+")
 
 
+_KEPT_FORMAT = {"\u200c", "\u200d"}
+
+
 def _clean(text: str) -> str:
-    return unicodedata.normalize("NFC", text or "").strip()
+    text = unicodedata.normalize("NFC", text or "")
+    text = "".join(
+        c for c in text if c in _KEPT_FORMAT or unicodedata.category(c) != "Cf"
+    )
+    return text.strip()
 
 
 def _key_part(text: str) -> str:
-    written = _clean(text).lower()
+    written = _clean(text).casefold()
     kept: list[str] = []
     base = ""
     for char in unicodedata.normalize("NFKD", written):
@@ -49,7 +56,8 @@ def _key_part(text: str) -> str:
 
 
 def _match_key(name: str, artist: str) -> str:
-    title = _EP_SUFFIX.sub("", _clean(name).lower())
+    written = _clean(name).casefold()
+    title = _EP_SUFFIX.sub("", written) or written
     return f"{_key_part(title)}\x1f{_key_part(artist)}"
 
 

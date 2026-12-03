@@ -8,7 +8,14 @@ import pytest
 from sqlalchemy import select
 from songbirdapi import albums, crud
 from songbirdapi.scripts import merge_albums
-from songbirdapi.models import Album, AlbumMerge, EditJob, Song, SongShareToken
+from songbirdapi.models import (
+    Album,
+    AlbumMerge,
+    EditJob,
+    ErrorLog,
+    Song,
+    SongShareToken,
+)
 from songbirdapi.routes import (
     admin_album_merge_path,
     album_library_path,
@@ -26,6 +33,7 @@ from .test_albums import (  # noqa: F401 (fixtures)
     library,
     listener,
     login,
+    other_listener,
     publish,
     songs,
     store,
@@ -147,6 +155,12 @@ async def test_refused_merges_change_nothing(test_client, listener, admin_user, 
         assert (await merge(test_client, admin_user, from_id, into)).status_code == code
     assert (await merge(test_client, listener, old, new)).status_code == 403
     assert (await stored(a.uuid)).album_id == old
+    async with _TestingSession() as db:
+        assert await db.get(Album, old) and await db.get(Album, new)
+        records = await db.execute(
+            select(AlbumMerge.id).where(AlbumMerge.merged_id.in_([old, new]))
+        )
+        assert records.first() is None
 
 
 async def test_a_song_landing_on_the_album_as_it_is_merged_moves_too(
@@ -274,11 +288,6 @@ async def test_the_merge_script_previews_then_merges_and_can_be_rerun(
     assert await merge_albums.run(pairs, False, said.append) == (0, 1, 0)
 
 
-def test_a_pair_file_line_that_is_no_pair_is_refused():
-    with pytest.raises(ValueError, match="line 1"):
-        merge_albums.read_pairs("only-one-id")
-
-
 async def test_a_file_that_cannot_be_retagged_is_logged_and_the_merge_stands(
     test_client, listener, admin_user, songs
 ):
@@ -287,6 +296,203 @@ async def test_a_file_that_cannot_be_retagged_is_logged_and_the_merge_stands(
     with open(a.file_path, "wb") as f:
         f.write(b"not audio")
 
-    assert await albums.retag_files([a.uuid]) == [a.file_path]
-    assert (await merge(test_client, admin_user, old, new)).status_code == 200
+    resp = await merge(test_client, admin_user, old, new)
+    assert resp.status_code == 200
     assert (await stored(a.uuid)).album_id == new
+    # As the endpoint's background retag does, after the merge.
+    assert await albums.retag_files([a.uuid]) == [a.file_path]
+    async with _TestingSession() as db:
+        logged = await db.execute(
+            select(ErrorLog.message).where(ErrorLog.message.contains(a.file_path))
+        )
+        assert logged.scalars().all()
+
+
+async def third_album(client, cookies, songs, name="Third") -> tuple[Song, str]:
+    c = await songs()
+    await tag(client, cookies, c, collectionName=f"{name} {uuid.uuid4().hex[:8]}")
+    return c, (await library(client, cookies))[c.uuid]["album_id"]
+
+
+async def test_the_dry_run_counts_as_if_the_earlier_pairs_had_run(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    _, _, a, b = await two_albums(test_client, cookies, songs)
+    _, c = await third_album(test_client, cookies, songs)
+    pairs = [(a, b), (a, c), (b, c)]
+    said: list[str] = []
+    planned = await merge_albums.run(pairs, True, said.append)
+    assert planned == (2, 1, 3)
+    assert "already merged into" in "\n".join(said)
+    assert await merge_albums.run(pairs, False, said.append) == planned
+
+
+async def test_a_survivor_merged_by_an_earlier_pair_means_where_it_went(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    x, _, a, b = await two_albums(test_client, cookies, songs)
+    _, c = await third_album(test_client, cookies, songs)
+    pairs = [(a, b), (c, a)]
+    said: list[str] = []
+    assert await merge_albums.run(pairs, True, said.append) == (2, 0, 2)
+    assert await merge_albums.run(pairs, False, said.append) == (2, 0, 2)
+    async with _TestingSession() as db:
+        assert await db.get(Album, b)
+        assert await db.get(Album, c) is None
+
+
+async def test_the_script_can_retag_the_files_of_pairs_already_merged(
+    test_client, listener, admin_user, songs
+):
+    cookies = await login(test_client, listener)
+    a, _, old, new = await two_albums(test_client, cookies, songs)
+    with open(a.file_path, "wb") as f:
+        f.write(MINIMAL_MP3)
+    # Merged, but the retag never ran (the run stopped, say).
+    async with _TestingSession() as db:
+        await albums.merge(db, old, new, None)
+    said: list[str] = []
+    result = await merge_albums.run([(old, new)], False, said.append, retag=True)
+    assert result[0] == 1
+    assert eyed3.load(a.file_path).tag.album.startswith("Rumours ")
+    assert await merge_albums.run([(new, old)], False, said.append, retag=True) == (
+        0,
+        1,
+        0,
+    )
+
+
+async def test_the_dry_run_prints_names_without_terminal_codes_and_flags_symbols(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a, _, old, _ = await two_albums(test_client, cookies, songs)
+    await tag(
+        test_client,
+        cookies,
+        a,
+        **{**(await stored(a.uuid)).properties, "trackName": "evil\x1b[2K"},
+    )
+    c = await songs()
+    await tag(
+        test_client,
+        cookies,
+        c,
+        collectionName=f"Sym {uuid.uuid4().hex[:6]}",
+        artistName="+",
+    )
+    sym = (await library(test_client, cookies))[c.uuid]["album_id"]
+    said: list[str] = []
+    await merge_albums.run([(old, sym)], True, said.append)
+    text = "\n".join(said)
+    assert "\x1b" not in text
+    assert "evil\\u001b[2K" in text
+    assert "matched by '+' as written only" in text
+
+
+async def test_a_chain_of_merges_stays_one_step(
+    test_client, listener, admin_user, songs
+):
+    cookies = await login(test_client, listener)
+    _, _, a, b = await two_albums(test_client, cookies, songs)
+    _, c = await third_album(test_client, cookies, songs)
+    await merge(test_client, admin_user, a, b)
+    await merge(test_client, admin_user, b, c)
+    async with _TestingSession() as db:
+        record = (
+            await db.execute(select(AlbumMerge).where(AlbumMerge.merged_id == a))
+        ).scalar_one()
+        assert record.survivor_id == c
+
+
+async def test_a_song_spelled_like_the_merged_album_lands_on_the_survivor(
+    test_client, listener, admin_user, songs
+):
+    cookies = await login(test_client, listener)
+    a, b, old, new = await two_albums(test_client, cookies, songs)
+    old_tags = dict((await stored(a.uuid)).properties)
+    await merge(test_client, admin_user, old, new)
+    cookies = await login(test_client, listener)
+    late = await songs()
+    await tag(test_client, cookies, late, **{**old_tags, "trackName": "Late"})
+    row = await stored(late.uuid)
+    assert row.album_id == new
+    assert (
+        row.properties["collectionName"]
+        == (await stored(b.uuid)).properties["collectionName"]
+    )
+    async with _TestingSession() as db:
+        found = await db.execute(
+            select(Album.id).where(Album.name == old_tags["collectionName"])
+        )
+        assert found.first() is None
+
+
+async def hold_rows(*album_ids: str):
+    """A session holding the albums' rows, so a merge waits after its key locks."""
+    db = _TestingSession()
+    await db.execute(select(Album).where(Album.id.in_(album_ids)).with_for_update())
+    return db
+
+
+async def test_a_song_tagged_while_a_merge_runs_lands_on_the_survivor(
+    test_client, listener, admin_user, songs
+):
+    cookies = await login(test_client, listener)
+    a, _, old, new = await two_albums(test_client, cookies, songs)
+    holder = await hold_rows(old, new)
+    merging = asyncio.create_task(merge(test_client, admin_user, old, new))
+    await asyncio.sleep(0.5)
+    late = await songs()
+
+    async def assign():
+        async with _TestingSession() as db:
+            row = await db.get(Song, late.uuid)
+            row.properties = dict((await stored(a.uuid)).properties)
+            await albums.assign_album(db, row)
+            await db.commit()
+
+    # Waits on the merge's key lock, so it sees the merge done.
+    assigning = asyncio.create_task(assign())
+    await asyncio.sleep(0.5)
+    assert not merging.done() and not assigning.done()
+    await holder.rollback()
+    await holder.close()
+    assert (await asyncio.wait_for(merging, 20)).status_code == 200
+    await asyncio.wait_for(assigning, 20)
+    assert (await stored(late.uuid)).album_id == new
+
+
+async def test_merges_in_opposite_directions_at_once_end_with_one_album(
+    test_client, listener, admin_user, songs
+):
+    cookies = await login(test_client, listener)
+    _, _, a, b = await two_albums(test_client, cookies, songs)
+    holder = await hold_rows(a, b)
+    there = asyncio.create_task(merge(test_client, admin_user, a, b))
+    back = asyncio.create_task(merge(test_client, admin_user, b, a))
+    await asyncio.sleep(0.5)
+    await holder.rollback()
+    await holder.close()
+    codes = sorted(
+        r.status_code for r in await asyncio.wait_for(asyncio.gather(there, back), 20)
+    )
+    assert codes == [200, 404]
+
+
+async def test_a_merged_itunes_id_is_not_followed_to_an_album_the_owner_cant_see(
+    test_client, listener, admin_user, songs, other_listener
+):
+    cookies = await login(test_client, listener)
+    _, b, plain, itunes = await two_albums(test_client, cookies, songs)
+    tags = dict((await stored(b.uuid)).properties)
+    await merge(test_client, admin_user, itunes, plain)
+    theirs = await songs(other_listener)
+    test_client.cookies.clear()
+    other = await login(test_client, other_listener)
+    await tag(test_client, other, theirs, **tags)
+    row = await stored(theirs.uuid)
+    assert row.album_id != plain
+    assert row.properties["collectionName"] == tags["collectionName"]

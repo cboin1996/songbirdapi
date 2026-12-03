@@ -42,6 +42,8 @@ class SharedSong(BaseModel):
     song_id: str
     properties: dict | None
     artwork_updated_at: int | None = None
+    # True when the server holds the art, so a player asks it rather than iTunes.
+    artwork_cached: bool = False
 
 
 class ShareInfoResponse(BaseModel):
@@ -52,6 +54,7 @@ class ShareInfoResponse(BaseModel):
     song_id: str | None = None
     properties: dict | None = None
     artwork_updated_at: int | None = None
+    artwork_cached: bool = False
     # An album or playlist link: its name (and an album's artist), and its
     # public songs as they are now.
     name: str | None = None
@@ -77,6 +80,11 @@ async def create_share_link(
 async def _collection_link(
     db: AsyncSession, user_id: str, **target: str
 ) -> "ShareTokenResponse":
+    # A link that would show nothing is refused up front.
+    try:
+        await _collection(db, SongShareToken(**target))
+    except HTTPException:
+        raise HTTPException(status_code=409, detail="nothing public to share")
     entry = await crud.create_share_token(
         db, None, user_id, ttl_days=crud.COLLECTION_SHARE_DAYS, **target
     )
@@ -209,6 +217,7 @@ async def get_share_info(token: str, db: AsyncSession = Depends(get_db)):
                     song_id=s.uuid,
                     properties=s.properties,
                     artwork_updated_at=s.artwork_updated_at,
+                    artwork_cached=s.artwork_thumb is not None,
                 )
                 for s in found.songs
             ],
@@ -222,6 +231,7 @@ async def get_share_info(token: str, db: AsyncSession = Depends(get_db)):
         song_id=song.uuid,
         properties=song.properties,
         artwork_updated_at=song.artwork_updated_at,
+        artwork_cached=song.artwork_thumb is not None,
     )
 
 

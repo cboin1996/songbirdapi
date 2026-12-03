@@ -211,6 +211,7 @@ async def test_a_song_link_still_works(test_client, owner, songs):
 async def test_only_the_owner_can_share_a_playlist(test_client, owner, stranger, songs):
     cookies = await login(test_client, owner)
     s = await songs()
+    await publish(s.uuid)
     pid = await make_playlist(test_client, cookies, [s.uuid])
     other = await login(test_client, stranger)
     resp = await test_client.post(share_playlist_path(pid), cookies=other)
@@ -327,6 +328,34 @@ async def test_an_album_link_lists_every_public_song_once_and_no_private_edit(
     assert (
         await test_client.get(share_song_artwork_path(token, mine.uuid))
     ).status_code == 404
+
+
+async def test_nothing_public_makes_no_link(test_client, owner, songs):
+    cookies = await login(test_client, owner)
+    private = await songs()
+    await tag(test_client, cookies, private, trackName="Mine")
+    pid = await make_playlist(test_client, cookies, [private.uuid])
+    resp = await test_client.post(share_playlist_path(pid), cookies=cookies)
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == "nothing public to share"
+
+
+async def test_a_link_says_which_songs_have_stored_art(test_client, owner, songs):
+    cookies = await login(test_client, owner)
+    s = await songs()
+    await tag(test_client, cookies, s, trackName="A")
+    await publish(s.uuid)
+    pid = await make_playlist(test_client, cookies, [s.uuid])
+    token = (await share(test_client, cookies, share_playlist_path(pid)))["token"]
+    assert (await info(test_client, token))["songs"][0]["artwork_cached"] is False
+    song_token = (await share(test_client, cookies, share_song_path(s.uuid)))["token"]
+    assert (await info(test_client, song_token))["artwork_cached"] is False
+
+    async with _TestingSession() as db:
+        (await crud.get_song(db, s.uuid)).artwork_thumb = "/nowhere/thumb.jpg"
+        await db.commit()
+    assert (await info(test_client, token))["songs"][0]["artwork_cached"] is True
+    assert (await info(test_client, song_token))["artwork_cached"] is True
 
 
 async def test_a_deleted_or_emptied_collection_is_gone(test_client, owner, songs):

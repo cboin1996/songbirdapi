@@ -21,6 +21,8 @@ class AlbumResult(AlbumSummary):
     song_count: int
     # "itunes" when the album has a provider id (missing tracks can be checked).
     provider: str | None = None
+    # Every song you can see on it is private.
+    private: bool = False
 
 
 class AlbumSearchResponse(BaseModel):
@@ -94,6 +96,7 @@ def _result(album, listed) -> AlbumResult:
         provider=album.provider,
         in_library_count=sum(1 for _, had in listed if had),
         song_count=len(listed),
+        private=bool(listed) and all(s.owner_id or s.parent_song_id for s, _ in listed),
     )
 
 

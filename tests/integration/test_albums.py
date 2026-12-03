@@ -1087,6 +1087,19 @@ async def test_a_provider_id_that_is_no_itunes_id_is_refused(
     assert resp.status_code == 422
 
 
+async def test_an_album_of_only_private_songs_says_so(test_client, listener, songs):
+    cookies = await login(test_client, listener)
+    mine, public = f"Tape {uuid.uuid4().hex[:8]}", f"Store {uuid.uuid4().hex[:8]}"
+    private_id = await _tape(test_client, cookies, songs, mine)
+    s = await songs()
+    await tag(test_client, cookies, s, collectionName=public, artistName="Band")
+    await publish(s.uuid)
+    public_id = (await library(test_client, cookies))[s.uuid]["album_id"]
+
+    assert (await catalog(test_client, cookies, private_id))["album"]["private"] is True
+    assert (await catalog(test_client, cookies, public_id))["album"]["private"] is False
+
+
 async def test_store_albums_are_matched_to_albums_on_songbird(
     test_client, listener, other_listener, songs, itunes
 ):

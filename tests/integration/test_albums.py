@@ -1018,7 +1018,6 @@ async def test_an_album_with_no_provider_is_matched_by_name_and_artist(
 
     assert store.searches == [f"{name} Band"]
     assert body["match"]["provider_id"] == pid
-    assert [c["provider_id"] for c in body["candidates"]] == [pid, other]
     assert [t["trackName"] for t in body["missing"]] == ["Two"]
     # A download of a missing track joins this album, not the store's.
     assert body["missing"][0]["collectionName"] == name
@@ -1029,57 +1028,74 @@ async def test_an_album_with_no_provider_is_matched_by_name_and_artist(
     assert body["album"]["provider"] is None
 
 
-async def test_with_no_exact_name_match_you_pick_from_the_candidates(
+async def test_without_the_exact_name_and_artist_no_itunes_album_matches(
     test_client, listener, songs, store
 ):
     cookies = await login(test_client, listener)
     name = f"Tape {uuid.uuid4().hex[:8]}"
     album_id = await _tape(test_client, cookies, songs, name)
-    pid = _provider_id()
-    store.found = [_itunes_album(pid, f"{name} (Deluxe)", "Band", 2)]
-    store.tracks[pid] = [_itunes_track(1, "One", pid), _itunes_track(2, "Two", pid)]
-
-    body = (await test_client.get(album_missing_path(album_id), cookies=cookies)).json()
-    assert body["match"] is None
-    assert body["missing"] is None
-    assert body["error"] is False
-    assert body["candidates"] == [
-        {
-            "provider_id": pid,
-            "name": f"{name} (Deluxe)",
-            "artist": "Band",
-            "track_count": 2,
-        }
+    near, theirs = _provider_id(), _provider_id() + "1"
+    store.found = [
+        _itunes_album(near, f"{name} (Deluxe)", "Band"),
+        _itunes_album(theirs, name, "Somebody Else"),
     ]
 
-    picked = (
-        await test_client.get(
-            album_missing_path(album_id), params={"provider_id": pid}, cookies=cookies
+    # Asking for one of them by id changes nothing.
+    for params in ({}, {"provider_id": near}, {"provider_id": theirs}):
+        resp = await test_client.get(
+            album_missing_path(album_id), params=params, cookies=cookies
         )
-    ).json()
-    assert picked["match"]["provider_id"] == pid
-    assert picked["match"]["track_count"] == 2
-    assert [t["trackName"] for t in picked["missing"]] == ["Two"]
+        body = resp.json()
+        assert body["match"] is None
+        assert body["missing"] is None
+        assert body["error"] is False
 
 
-async def test_the_search_drops_edition_words_and_other_artists(
+async def test_of_two_itunes_albums_with_the_exact_name_the_asked_one_is_used(
     test_client, listener, songs, store
 ):
     cookies = await login(test_client, listener)
     name = f"Tape {uuid.uuid4().hex[:8]}"
-    album_id = await _tape(test_client, cookies, songs, f"{name} (Deluxe) [Live] 2009")
-    theirs, ours = _provider_id(), _provider_id() + "1"
+    album_id = await _tape(test_client, cookies, songs, name)
+    first, second = _provider_id(), _provider_id() + "1"
     store.found = [
-        _itunes_album(theirs, "Deluxe", "Somebody Else"),
-        _itunes_album(ours, name, "Band"),
+        _itunes_album(first, name, "Band", 1),
+        _itunes_album(second, name, "Band", 2),
     ]
+    store.tracks[second] = [
+        _itunes_track(1, "One", second),
+        _itunes_track(2, "Two", second),
+    ]
+
+    body = (
+        await test_client.get(
+            album_missing_path(album_id),
+            params={"provider_id": second},
+            cookies=cookies,
+        )
+    ).json()
+    assert body["match"]["provider_id"] == second
+    assert [t["trackName"] for t in body["missing"]] == ["Two"]
+
+
+async def test_the_search_drops_edition_words_but_the_match_does_not(
+    test_client, listener, songs, store
+):
+    cookies = await login(test_client, listener)
+    name = f"Tape {uuid.uuid4().hex[:8]}"
+    full = f"{name} (Deluxe) [Live] 2009"
+    album_id = await _tape(test_client, cookies, songs, full)
+    plain, exact = _provider_id(), _provider_id() + "1"
+    store.found = [
+        _itunes_album(plain, name, "Band"),
+        _itunes_album(exact, full, "Band"),
+    ]
+    store.tracks[exact] = [_itunes_track(1, "One", exact)]
 
     body = (await test_client.get(album_missing_path(album_id), cookies=cookies)).json()
 
     assert store.searches == [f"{name} Band"]
-    assert [c["provider_id"] for c in body["candidates"]] == [ours]
-    # Not the album's exact name: you pick.
-    assert body["match"] is None
+    assert body["match"]["provider_id"] == exact
 
 
 async def test_a_failed_album_search_gives_the_error_flag(

@@ -79,8 +79,6 @@ class MissingTracksResponse(BaseModel):
     error: bool
     # The iTunes album the tracks were checked against; null when none is settled.
     match: StoreAlbum | None = None
-    # For an album with no iTunes ID: the iTunes albums its name and artist find.
-    candidates: list[StoreAlbum] = []
 
 
 def _catalog_songs(listed) -> list[CatalogSong]:
@@ -174,38 +172,35 @@ async def get_missing_tracks(
 ):
     """The tracks of the album's iTunes album that no song on the server stands for.
 
-    The iTunes album is the one asked for (`provider_id`), else the album's own,
-    else the one with exactly its name and artist. Only the album's own is
-    stored (its track count); the rest is the caller's view.
+    The iTunes album is the album's own, else one with exactly its name and
+    artist (ignoring case): `provider_id` says which when several do. Nothing
+    looser, so another album's tracks are never offered for this one. Only the
+    album's own is stored (its track count).
     """
     album = await _visible_or_404(db, current_user.id, album_id)
     own = album.provider_id if album.provider == albums.ITUNES else None
-    candidates: list[dict] = []
+    chosen, found = own, None
     match, tracks, count, missing, error = None, None, None, None, False
     try:
         if not own:
-            candidates = await itunes_lookup.album_search(album.name, album.artist)
-        chosen = provider_id or own
-        if not chosen:
-            chosen = next(
-                (
-                    c["provider_id"]
-                    for c in candidates
-                    if albums.same_name(album, c["name"], c["artist"])
-                ),
-                None,
+            exact = [
+                a
+                for a in await itunes_lookup.album_search(album.name, album.artist)
+                if albums.same_name(album, a["name"], a["artist"])
+            ]
+            found = next(
+                (a for a in exact if a["provider_id"] == provider_id),
+                exact[0] if exact else None,
             )
+            chosen = found["provider_id"] if found else None
         if chosen:
             tracks, count = await itunes_lookup.album_tracks(chosen)
     except itunes_lookup.LookupFailed:
         error = True
     if tracks is not None:
-        if chosen == own:
+        if own:
             await albums.set_track_count(db, album, count)
-        match = next(
-            (c for c in candidates if c["provider_id"] == chosen),
-            None,
-        ) or {
+        match = found or {
             "provider_id": chosen,
             "name": tracks[0].collectionName if tracks else album.name,
             "artist": tracks[0].artistName if tracks else album.artist,
@@ -218,7 +213,7 @@ async def get_missing_tracks(
         )
         # Another iTunes album stands in: a download of one of its tracks must
         # still join this album.
-        if chosen != own:
+        if not own:
             missing = [{**t, **albums.tags_for_album(album)} for t in missing]
     return MissingTracksResponse(
         album=_result(album, listed),
@@ -226,7 +221,6 @@ async def get_missing_tracks(
         missing=missing,
         error=error,
         match=match,
-        candidates=candidates,
     )
 
 

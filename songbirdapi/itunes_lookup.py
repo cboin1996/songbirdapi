@@ -20,7 +20,6 @@ from songbirdcore.models.itunes_api import ItunesApiSongModel
 
 LOOKUP_URL = "https://itunes.apple.com/lookup"
 SEARCH_URL = "https://itunes.apple.com/search"
-CANDIDATES = 5
 SEARCH_ROWS = 25
 TIMEOUT_S = 5
 CACHE_TTL_S = 3600
@@ -171,19 +170,13 @@ def _search_name(name: str) -> str:
 
 
 async def album_search(name: str, artist: str) -> list[dict]:
-    """iTunes albums for this name and artist, best first, only the artist's own
-    when it has any. Raises LookupFailed."""
+    """iTunes albums found for this name and artist. Raises LookupFailed."""
     term = f"{_search_name(name)} {artist}".strip()
     key = f"search:{term.lower()}"
     hit = _cached(_searches, key)
     if hit:
-        found = hit[0]
-    else:
-        params = {"term": term, "entity": "album", "limit": SEARCH_ROWS}
-        found = _parse_albums(await _request(key, SEARCH_URL, params))
-        _keep(_searches, key, found)
-    own = [a for a in found if a["artist"].lower() == artist.strip().lower()]
-    pool = own or found
-    # The exact name first, so it is never cut off.
-    pool = sorted(pool, key=lambda a: a["name"].lower() != name.strip().lower())
-    return pool[:CANDIDATES]
+        return hit[0]
+    params = {"term": term, "entity": "album", "limit": SEARCH_ROWS}
+    found = _parse_albums(await _request(key, SEARCH_URL, params))
+    _keep(_searches, key, found)
+    return found

@@ -80,6 +80,11 @@ def match_key(name: str, artist: str) -> str:
     return f"{_key_part(title)}\x1f{_key_part(artist)}"
 
 
+def name_has_no_letters(name: str) -> bool:
+    """A name of symbols only, which matches nothing but itself as written."""
+    return not any(c.isalnum() for c in clean(name))
+
+
 def set_names(album: Album, name: str, artist: str) -> None:
     """The one way to rename an album: its key follows."""
     album.name, album.artist = name, artist

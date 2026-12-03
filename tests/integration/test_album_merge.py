@@ -7,6 +7,7 @@ import eyed3
 import pytest
 from sqlalchemy import select
 from songbirdapi import albums, crud
+from songbirdapi.scripts import merge_albums
 from songbirdapi.models import Album, AlbumMerge, EditJob, Song, SongShareToken
 from songbirdapi.routes import (
     admin_album_merge_path,
@@ -242,6 +243,40 @@ async def test_a_merged_away_itunes_id_lands_on_the_survivor(
     async with _TestingSession() as db:
         found = await db.execute(select(Album.id).where(Album.provider_id == gone_id))
         assert found.first() is None
+
+
+async def test_the_merge_script_previews_then_merges_and_can_be_rerun(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a, b, old, new = await two_albums(test_client, cookies, songs)
+    await tag(
+        test_client,
+        cookies,
+        b,
+        **{**(await stored(b.uuid)).properties, "trackName": "TRACK"},
+    )
+    await publish(a.uuid)
+    link = await test_client.post(share_album_path(old), json={}, cookies=cookies)
+    assert link.status_code == 200, link.text
+    pairs = merge_albums.read_pairs(f"# twins\n\n{old} {new}\n")
+    said: list[str] = []
+
+    assert await merge_albums.run(pairs, True, said.append) == (1, 0, 1)
+    text = "\n".join(said)
+    assert "songs to move: 1" in text
+    assert "share links to move: 1" in text
+    assert "same title on both: track" in text
+    assert (await stored(a.uuid)).album_id == old
+
+    assert await merge_albums.run(pairs, False, said.append) == (1, 0, 1)
+    assert (await stored(a.uuid)).album_id == new
+    assert await merge_albums.run(pairs, False, said.append) == (0, 1, 0)
+
+
+def test_a_pair_file_line_that_is_no_pair_is_refused():
+    with pytest.raises(ValueError, match="line 1"):
+        merge_albums.read_pairs("only-one-id")
 
 
 async def test_a_file_that_cannot_be_retagged_is_logged_and_the_merge_stands(

@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from songbirdcore.models.itunes_api import ItunesApiSongModel
@@ -37,6 +37,36 @@ class AlbumDetail(BaseModel):
     songs: list[CatalogSong]
 
 
+class StoreAlbum(BaseModel):
+    """An iTunes album."""
+
+    provider_id: str
+    name: str
+    artist: str
+    track_count: int | None = None
+
+
+class StoreAlbumRef(BaseModel):
+    provider_id: str = Field(max_length=32)
+    name: str = Field(max_length=500)
+    artist: str = Field(max_length=500)
+
+
+class MatchRequest(BaseModel):
+    items: list[StoreAlbumRef] = Field(max_length=200)
+
+
+class StoreMatch(BaseModel):
+    provider_id: str
+    album_id: str
+    song_count: int
+    in_library_count: int
+
+
+class MatchResponse(BaseModel):
+    matches: list[StoreMatch]
+
+
 class MissingTracksResponse(BaseModel):
     album: AlbumResult
     # The catalog list, so the page still has the server's tracks when iTunes fails.
@@ -45,6 +75,10 @@ class MissingTracksResponse(BaseModel):
     missing: list[ItunesApiSongModel] | None
     # True when iTunes couldn't be reached in time: the web says "couldn't check iTunes".
     error: bool
+    # The iTunes album the tracks were checked against; null when none is settled.
+    match: StoreAlbum | None = None
+    # For an album with no iTunes ID: the iTunes albums its name and artist find.
+    candidates: list[StoreAlbum] = []
 
 
 def _catalog_songs(listed) -> list[CatalogSong]:
@@ -80,6 +114,30 @@ async def search_albums(
     )
 
 
+@router.post("/match", response_model=MatchResponse)
+async def match_store_albums(
+    body: MatchRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Which of these iTunes albums have songs on songbird that you can see."""
+    found = await albums.match_visible(
+        db, current_user.id, [(i.provider_id, i.name, i.artist) for i in body.items]
+    )
+    lists = await albums.catalog_lists(db, current_user.id, list(set(found.values())))
+    return MatchResponse(
+        matches=[
+            StoreMatch(
+                provider_id=pid,
+                album_id=album_id,
+                song_count=len(lists[album_id]),
+                in_library_count=sum(1 for _, had in lists[album_id] if had),
+            )
+            for pid, album_id in found.items()
+        ]
+    )
+
+
 async def _visible_or_404(db, user_id: str, album_id: str):
     album = await albums.visible_album(db, user_id, album_id)
     if album is None:
@@ -107,29 +165,65 @@ async def get_album(
 @router.get("/{album_id}/missing", response_model=MissingTracksResponse)
 async def get_missing_tracks(
     album_id: str = Path(..., max_length=64),
+    provider_id: str | None = Query(None, pattern=r"^[1-9][0-9]{0,19}$"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """The album's iTunes tracks that no song on the server stands for."""
+    """The tracks of the album's iTunes album that no song on the server stands for.
+
+    The iTunes album is the one asked for (`provider_id`), else the album's own,
+    else the one with exactly its name and artist. Only the album's own is
+    stored (its track count); the rest is the caller's view.
+    """
     album = await _visible_or_404(db, current_user.id, album_id)
-    missing, error = None, False
-    if album.provider == albums.ITUNES and album.provider_id:
-        try:
-            tracks, count = await itunes_lookup.album_tracks(album.provider_id)
-        except itunes_lookup.LookupFailed:
-            error = True
-        else:
+    own = album.provider_id if album.provider == albums.ITUNES else None
+    candidates: list[dict] = []
+    match, tracks, count, missing, error = None, None, None, None, False
+    try:
+        if not own:
+            candidates = await itunes_lookup.album_search(album.name, album.artist)
+        chosen = provider_id or own
+        if not chosen:
+            chosen = next(
+                (
+                    c["provider_id"]
+                    for c in candidates
+                    if albums.same_name(album, c["name"], c["artist"])
+                ),
+                None,
+            )
+        if chosen:
+            tracks, count = await itunes_lookup.album_tracks(chosen)
+    except itunes_lookup.LookupFailed:
+        error = True
+    if tracks is not None:
+        if chosen == own:
             await albums.set_track_count(db, album, count)
+        match = next(
+            (c for c in candidates if c["provider_id"] == chosen),
+            None,
+        ) or {
+            "provider_id": chosen,
+            "name": tracks[0].collectionName if tracks else album.name,
+            "artist": tracks[0].artistName if tracks else album.artist,
+        }
+        match = {**match, "track_count": count or match.get("track_count")}
     listed = (await albums.catalog_lists(db, current_user.id, [album.id]))[album.id]
-    if album.provider == albums.ITUNES and not error and album.provider_id:
+    if tracks is not None:
         missing = albums.missing_tracks(
             [t.model_dump() for t in tracks], [s for s, _ in listed]
         )
+        # Another iTunes album stands in: a download of one of its tracks must
+        # still join this album.
+        if chosen != own:
+            missing = [{**t, **albums.tags_for_album(album)} for t in missing]
     return MissingTracksResponse(
         album=_result(album, listed),
         songs=_catalog_songs(listed),
         missing=missing,
         error=error,
+        match=match,
+        candidates=candidates,
     )
 
 

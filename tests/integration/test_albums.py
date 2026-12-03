@@ -947,17 +947,177 @@ async def test_a_failed_lookup_is_not_repeated_straight_away(
     assert itunes.calls == 1
 
 
-async def test_an_album_with_no_provider_has_nothing_to_check(
-    test_client, listener, songs, itunes
+def _itunes_album(provider_id: str, name: str, artist: str, count: int = 3) -> dict:
+    return {
+        "wrapperType": "collection",
+        "collectionId": int(provider_id),
+        "collectionName": name,
+        "artistName": artist,
+        "trackCount": count,
+    }
+
+
+@pytest.fixture
+def store(monkeypatch):
+    """iTunes with album search and lookup, faked at the HTTP boundary.
+    .found answers a search; .tracks[id] answers that album's lookup."""
+    from songbirdapi import itunes_lookup
+
+    class Fake:
+        found: list = []
+        tracks: dict = {}
+        error: Exception | None = None
+        searches: list = []
+
+    fake = Fake()
+    fake.found, fake.tracks, fake.searches = [], {}, []
+
+    def get(url, params, timeout):
+        if fake.error:
+            raise fake.error
+        if url == "https://itunes.apple.com/search":
+            assert params["entity"] == "album"
+            fake.searches.append(params["term"])
+            return {"results": fake.found}
+        return {"results": fake.tracks[params["id"]]}
+
+    monkeypatch.setattr(itunes_lookup, "_http_get", get)
+    return fake
+
+
+async def _tape(client, cookies, songs, name):
+    """One song, track 1, on an album with no provider id."""
+    s = await songs()
+    await tag(
+        client,
+        cookies,
+        s,
+        collectionName=name,
+        artistName="Band",
+        trackName="One",
+        trackNumber=1,
+        collectionId="",
+    )
+    return (await library(client, cookies))[s.uuid]["album_id"]
+
+
+async def test_an_album_with_no_provider_is_matched_by_name_and_artist(
+    test_client, listener, songs, store
 ):
     cookies = await login(test_client, listener)
-    a = await songs()
-    await tag(test_client, cookies, a, collectionName=f"Tape {uuid.uuid4().hex[:8]}")
-    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+    name = f"Tape {uuid.uuid4().hex[:8]}"
+    album_id = await _tape(test_client, cookies, songs, name)
+    other, pid = _provider_id(), _provider_id() + "1"
+    store.found = [
+        _itunes_album(other, f"{name} (Deluxe)", "Band"),
+        _itunes_album(pid, name.upper(), "band", 2),
+    ]
+    store.tracks[pid] = [_itunes_track(1, "One", pid), _itunes_track(2, "Two", pid)]
+
     body = (await test_client.get(album_missing_path(album_id), cookies=cookies)).json()
+
+    assert store.searches == [f"{name} Band"]
+    assert body["match"]["provider_id"] == pid
+    assert [c["provider_id"] for c in body["candidates"]] == [other, pid]
+    assert [t["trackName"] for t in body["missing"]] == ["Two"]
+    # A download of a missing track joins this album, not the store's.
+    assert body["missing"][0]["collectionName"] == name
+    assert body["missing"][0]["collectionArtistName"] == "Band"
+    assert body["missing"][0]["collectionId"] == ""
+    # A guess changes nothing stored.
+    assert body["album"]["track_count"] is None
+    assert body["album"]["provider"] is None
+
+
+async def test_with_no_exact_name_match_you_pick_from_the_candidates(
+    test_client, listener, songs, store
+):
+    cookies = await login(test_client, listener)
+    name = f"Tape {uuid.uuid4().hex[:8]}"
+    album_id = await _tape(test_client, cookies, songs, name)
+    pid = _provider_id()
+    store.found = [_itunes_album(pid, f"{name} (Deluxe)", "Band", 2)]
+    store.tracks[pid] = [_itunes_track(1, "One", pid), _itunes_track(2, "Two", pid)]
+
+    body = (await test_client.get(album_missing_path(album_id), cookies=cookies)).json()
+    assert body["match"] is None
     assert body["missing"] is None
     assert body["error"] is False
-    assert itunes.calls == 0
+    assert body["candidates"] == [
+        {
+            "provider_id": pid,
+            "name": f"{name} (Deluxe)",
+            "artist": "Band",
+            "track_count": 2,
+        }
+    ]
+
+    picked = (
+        await test_client.get(
+            album_missing_path(album_id), params={"provider_id": pid}, cookies=cookies
+        )
+    ).json()
+    assert picked["match"]["provider_id"] == pid
+    assert picked["match"]["track_count"] == 2
+    assert [t["trackName"] for t in picked["missing"]] == ["Two"]
+
+
+async def test_a_failed_album_search_gives_the_error_flag(
+    test_client, listener, songs, store
+):
+    import requests
+
+    cookies = await login(test_client, listener)
+    album_id = await _tape(test_client, cookies, songs, f"Tape {uuid.uuid4().hex[:8]}")
+    store.error = requests.ConnectionError("down")
+    body = (await test_client.get(album_missing_path(album_id), cookies=cookies)).json()
+    assert body["error"] is True
+    assert body["missing"] is None
+    assert [s["properties"]["trackName"] for s in body["songs"]] == ["One"]
+
+
+async def test_a_provider_id_that_is_no_itunes_id_is_refused(
+    test_client, listener, songs, store
+):
+    cookies = await login(test_client, listener)
+    album_id = await _tape(test_client, cookies, songs, f"Tape {uuid.uuid4().hex[:8]}")
+    resp = await test_client.get(
+        album_missing_path(album_id), params={"provider_id": "0x"}, cookies=cookies
+    )
+    assert resp.status_code == 422
+
+
+async def test_store_albums_are_matched_to_albums_on_songbird(
+    test_client, listener, other_listener, songs, itunes
+):
+    cookies = await login(test_client, listener)
+    pid = _provider_id()
+    by_id = await _store_album(test_client, cookies, songs, pid, [(1, "One")])
+    name = f"Tape {uuid.uuid4().hex[:8]}"
+    by_name = await _tape(test_client, cookies, songs, name)
+    asked = {
+        "items": [
+            {"provider_id": pid, "name": "Renamed", "artist": "Nobody"},
+            {"provider_id": "123", "name": name.upper(), "artist": "BAND"},
+            {"provider_id": "456", "name": "Not here", "artist": "Band"},
+        ]
+    }
+    body = (
+        await test_client.post(f"{ALBUMS}/match", json=asked, cookies=cookies)
+    ).json()
+    assert body["matches"] == [
+        {"provider_id": pid, "album_id": by_id, "song_count": 1, "in_library_count": 1},
+        {
+            "provider_id": "123",
+            "album_id": by_name,
+            "song_count": 1,
+            "in_library_count": 1,
+        },
+    ]
+    # Private songs only: another user matches nothing.
+    other = await login(test_client, other_listener)
+    body = (await test_client.post(f"{ALBUMS}/match", json=asked, cookies=other)).json()
+    assert body["matches"] == []
 
 
 async def test_missing_tracks_of_another_users_private_album_is_404(

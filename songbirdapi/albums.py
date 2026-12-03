@@ -232,6 +232,55 @@ async def search_visible(
     return rows[:limit], len(rows) > limit
 
 
+async def match_visible(
+    db: AsyncSession, user_id: str, wanted: list[tuple[str, str, str]]
+) -> dict[str, str]:
+    """Which store albums are on songbird: (provider_id, name, artist) each,
+    answered as {provider_id: album id} for those you can see. By iTunes ID,
+    else by name and artist ignoring case, among albums with no ID. One query."""
+    if not wanted:
+        return {}
+    rows = (
+        (
+            await db.execute(
+                select(Album)
+                .where(
+                    _visible_to(user_id),
+                    or_(
+                        Album.provider_id.in_([pid for pid, _, _ in wanted]),
+                        func.lower(Album.name).in_(
+                            [clean(name).lower() for _, name, _ in wanted]
+                        ),
+                    ),
+                )
+                .order_by(Album.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_id = {a.provider_id: a.id for a in rows if a.provider == ITUNES}
+    by_name: dict[tuple[str, str], str] = {}
+    for a in rows:
+        if a.provider is None:
+            by_name.setdefault((a.name.lower(), a.artist.lower()), a.id)
+    found = {}
+    for pid, name, artist in wanted:
+        album_id = by_id.get(pid) or by_name.get(
+            (clean(name).lower(), clean(artist).lower())
+        )
+        if album_id:
+            found[pid] = album_id
+    return found
+
+
+def same_name(a: Album, name: str, artist: str) -> bool:
+    return (
+        clean(name).lower() == a.name.lower()
+        and clean(artist).lower() == a.artist.lower()
+    )
+
+
 async def prune_album(db: AsyncSession, album_id: str | None) -> None:
     """Delete the album if no song points at it any more. Commits.
 

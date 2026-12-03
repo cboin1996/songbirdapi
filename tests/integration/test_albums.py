@@ -1018,7 +1018,7 @@ async def test_an_album_with_no_provider_is_matched_by_name_and_artist(
 
     assert store.searches == [f"{name} Band"]
     assert body["match"]["provider_id"] == pid
-    assert [c["provider_id"] for c in body["candidates"]] == [other, pid]
+    assert [c["provider_id"] for c in body["candidates"]] == [pid, other]
     assert [t["trackName"] for t in body["missing"]] == ["Two"]
     # A download of a missing track joins this album, not the store's.
     assert body["missing"][0]["collectionName"] == name
@@ -1060,6 +1060,26 @@ async def test_with_no_exact_name_match_you_pick_from_the_candidates(
     assert picked["match"]["provider_id"] == pid
     assert picked["match"]["track_count"] == 2
     assert [t["trackName"] for t in picked["missing"]] == ["Two"]
+
+
+async def test_the_search_drops_edition_words_and_other_artists(
+    test_client, listener, songs, store
+):
+    cookies = await login(test_client, listener)
+    name = f"Tape {uuid.uuid4().hex[:8]}"
+    album_id = await _tape(test_client, cookies, songs, f"{name} (Deluxe) [Live] 2009")
+    theirs, ours = _provider_id(), _provider_id() + "1"
+    store.found = [
+        _itunes_album(theirs, "Deluxe", "Somebody Else"),
+        _itunes_album(ours, name, "Band"),
+    ]
+
+    body = (await test_client.get(album_missing_path(album_id), cookies=cookies)).json()
+
+    assert store.searches == [f"{name} Band"]
+    assert [c["provider_id"] for c in body["candidates"]] == [ours]
+    # Not the album's exact name: you pick.
+    assert body["match"] is None
 
 
 async def test_a_failed_album_search_gives_the_error_flag(

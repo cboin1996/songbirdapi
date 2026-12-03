@@ -21,6 +21,7 @@ from songbirdcore.models.itunes_api import ItunesApiSongModel
 LOOKUP_URL = "https://itunes.apple.com/lookup"
 SEARCH_URL = "https://itunes.apple.com/search"
 CANDIDATES = 5
+SEARCH_ROWS = 25
 TIMEOUT_S = 5
 CACHE_TTL_S = 3600
 CACHE_MAX = 256
@@ -30,6 +31,8 @@ MAX_LOOKUPS = 4
 logger = logging.getLogger(__name__)
 
 _VALID_ID = re.compile(r"^[1-9][0-9]{0,19}$")
+# "(Deluxe Edition)", "[Remastered]" and a trailing year: iTunes matches them as words.
+_EXTRAS = re.compile(r"\([^()]*\)|\[[^\[\]]*\]|(?<=\s)(19|20)\d\d$")
 _cache: "OrderedDict[str, tuple[float, list[ItunesApiSongModel], int | None]]" = (
     OrderedDict()
 )
@@ -155,17 +158,32 @@ def _parse_albums(body: dict) -> list[dict]:
                 "track_count": count if isinstance(count, int) and count > 0 else None,
             }
         )
-    return found[:CANDIDATES]
+    return found
+
+
+def _search_name(name: str) -> str:
+    bare = name
+    while True:
+        shorter = " ".join(_EXTRAS.sub(" ", bare).split())
+        if shorter == bare:
+            return bare or name
+        bare = shorter
 
 
 async def album_search(name: str, artist: str) -> list[dict]:
-    """iTunes albums for this name and artist, best first. Raises LookupFailed."""
-    term = f"{name} {artist}".strip()
+    """iTunes albums for this name and artist, best first, only the artist's own
+    when it has any. Raises LookupFailed."""
+    term = f"{_search_name(name)} {artist}".strip()
     key = f"search:{term.lower()}"
     hit = _cached(_searches, key)
     if hit:
-        return hit[0]
-    params = {"term": term, "entity": "album", "limit": CANDIDATES}
-    found = _parse_albums(await _request(key, SEARCH_URL, params))
-    _keep(_searches, key, found)
-    return found
+        found = hit[0]
+    else:
+        params = {"term": term, "entity": "album", "limit": SEARCH_ROWS}
+        found = _parse_albums(await _request(key, SEARCH_URL, params))
+        _keep(_searches, key, found)
+    own = [a for a in found if a["artist"].lower() == artist.strip().lower()]
+    pool = own or found
+    # The exact name first, so it is never cut off.
+    pool = sorted(pool, key=lambda a: a["name"].lower() != name.strip().lower())
+    return pool[:CANDIDATES]

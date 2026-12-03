@@ -15,8 +15,9 @@ router = APIRouter(prefix="/albums", tags=["albums"])
 
 
 class AlbumResult(AlbumSummary):
-    # "in library X of Y": X = in_library_count, Y = track_count; with no
-    # track_count the web shows "N songs", N = song_count.
+    # "in library X of Y": X = in_library_count, Y = track_count. An album with no
+    # iTunes ID has no stored count: its songs' tags give one when they agree, else
+    # it is null and the web shows no total.
     in_library_count: int
     song_count: int
     # "itunes" when the album has a provider id (missing tracks can be checked).
@@ -28,6 +29,9 @@ class AlbumResult(AlbumSummary):
 class AlbumSearchResponse(BaseModel):
     items: list[AlbumResult]
     has_more: bool
+    # With album_artist or track_artist given: the album you can see that a song
+    # tagged album `q` by that artist would match, however either is spelled.
+    key_match: AlbumResult | None = None
 
 
 class CatalogSong(SongResponse):
@@ -89,8 +93,14 @@ def _catalog_songs(listed) -> list[CatalogSong]:
 
 
 def _result(album, listed) -> AlbumResult:
+    summary = crud.album_summary(album)
+    # Never stored: it follows the tags, and only those of songs the caller sees.
+    if summary["track_count"] is None and album.provider is None:
+        summary["track_count"] = albums.tagged_track_count(
+            [s.properties for s, _ in listed]
+        )
     return AlbumResult(
-        **crud.album_summary(album),
+        **summary,
         provider=album.provider,
         in_library_count=sum(1 for _, had in listed if had),
         song_count=len(listed),
@@ -103,15 +113,24 @@ async def search_albums(
     q: str = Query("", max_length=200),
     limit: int = Query(10, ge=1, le=200),
     offset: int = Query(0, ge=0, le=10_000),
+    album_artist: str | None = Query(None, max_length=500),
+    track_artist: str | None = Query(None, max_length=500),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Albums the caller can see (a public song, or a song in their library)."""
     rows, has_more = await albums.search_visible(db, current_user.id, q, limit, offset)
-    lists = await albums.catalog_lists(db, current_user.id, [a.id for a in rows])
+    match = None
+    if album_artist is not None or track_artist is not None:
+        match = await albums.visible_by_key(
+            db, current_user.id, q, album_artist or "", track_artist or ""
+        )
+    ids = [a.id for a in rows] + ([match.id] if match else [])
+    lists = await albums.catalog_lists(db, current_user.id, list(set(ids)))
     return AlbumSearchResponse(
         items=[_result(a, lists[a.id]) for a in rows],
         has_more=has_more,
+        key_match=_result(match, lists[match.id]) if match else None,
     )
 
 
@@ -172,8 +191,8 @@ async def get_missing_tracks(
 ):
     """The tracks of the album's iTunes album that no song on the server stands for.
 
-    The iTunes album is the album's own, else one with exactly its name and
-    artist (ignoring case): `provider_id` says which when several do. Nothing
+    The iTunes album is the album's own, else one whose name and artist match
+    its own by key: `provider_id` says which when several do. Nothing
     looser, so another album's tracks are never offered for this one. Only the
     album's own is stored (its track count).
     """

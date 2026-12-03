@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 
 from songbirdapi.dependencies import load_settings
 
-from . import database, security
+from . import albums, database, security
 from .models import ErrorLog
 from .routers import (
     admin,
@@ -71,6 +71,7 @@ async def lifespan(app: FastAPI):
     )
     await _prune_sessions_at_startup()
     yield
+    await albums.file_writes_done()
     await database.dispose_engine()
 
 

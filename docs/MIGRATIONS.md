@@ -79,6 +79,8 @@ Run migrations from a one-shot container (the `--rm` form) before bringing the s
 
 ## Recent migrations
 
+- **`9c3d5e7f1a22_album_merges.py`**: `album_merges`, one row per album merged into another (its id, name, artist, provider, key, the survivor, who, when). Downgrade drops it: merged ids stop resolving.
+- **`7b1e4c2a9d10_album_match_key.py`**: `albums.match_key`, filled by a frozen copy of `albums.match_key` (a unit test keeps the two in step). An older API image writes `''`; `scripts/rekey_albums` mends it.
 - **`383f81162757_collection_share_links.py`**: share links may point at an album or a playlist (`ck_share_one_target`: exactly one target). Downgrade deletes every album and playlist link.
 - **`3155a2a9473d_add_album_search_index.py`**: trigram index for album search.
 - **`e6dca15b60a0_add_albums.py`**: `albums` table and `songs.album_id`, filled from existing tags. Downgrade loses the album picks users made in the editor (the tags remain).

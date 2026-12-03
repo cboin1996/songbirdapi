@@ -172,6 +172,24 @@ The release adds `songs.artwork_updated_at` and `songs.tagged_at`. Both are addi
 - **One uvicorn process is assumed**: the 3-zip cap and the iTunes cache are per process.
 - **A proxy in front of `/v1`** should not buffer the zip; the API sends `X-Accel-Buffering: no`.
 
+## Album match keys and merges (v0.2.0): deploy, rollback, merging
+
+- **Back up first** (`/songbird-backup`), then release the API (tag), then the web (v0.7.0). The web's merge action and Create check need the new API; the new web against the old API still offers Create by exact name and its merge button answers 404.
+- **Migrations** `7b1e4c2a9d10` (`albums.match_key`, filled from each album's name and artist) and `9c3d5e7f1a22` (`album_merges`) run in one `alembic upgrade head`. The key fill takes an exclusive lock on `albums` while it runs; time it on the prod copy before the release.
+- **Never boot the new image before migrating.** Startup `create_all` would create an empty `album_merges` table and `9c3d5e7f1a22` would then fail. Recovery: stop the API, `DROP TABLE album_merges;` (only while it is empty), run `alembic upgrade head`.
+- **After the deploy, and after any roll forward**, run `docker-compose run --rm --entrypoint python songbirdapi -m songbirdapi.scripts.rekey_albums`. The old container serves while the migration runs, and an older image writes albums with an empty key. The API mends such an album when a song names it exactly; the script mends all of them.
+- **Rolling back the image** needs no downgrade: the old API ignores `match_key` and `album_merges`. Old album ids of merged albums answer 404 under it. Roll forward, then run `rekey_albums` and `assign_albums`.
+- **A downgrade** drops `album_merges` (old ids stop resolving) and the keys.
+- **Merges can't be undone.** Rolling a batch back means restoring the database and `/mnt/jellydisk3/songbird/data` together from the same backup.
+
+### Merging a reviewed batch
+
+1. `/songbird-backup`, then restore it locally and run the dry run there first.
+2. Put the pairs file (`<merged id> <survivor id>` per line) in `./data` on keebox, so the container sees it under `/data`.
+3. Dry run: `docker-compose run --rm --entrypoint python songbirdapi -m songbirdapi.scripts.merge_albums /data/pairs.txt --dry-run`. It counts as if the earlier pairs had run, flags same titles on both albums and names matched only as written, and lists the start of each share link that moves.
+4. After approval, the same without `--dry-run`. Each pair is merged and its files retagged before the next; a failed pair is reported and the run carries on. A rerun skips pairs already merged.
+5. If a run stopped (or an admin merge's background retag was lost to a restart), `--retag` on the same file rewrites the files of the pairs already merged.
+
 ## Sessions: deploy, rollback, risks
 
 - **Deploy order: either.** The new web middleware works against the old API (it forwards the rotated cookie only if the API sends one). The new API with the old middleware also works: the old middleware drops the rotated refresh cookie, so the browser keeps presenting the token it already had, which the API treats as a replay or a branch and never as reuse. It costs a few extra branches until web ships, so the release command's API-first order is fine.

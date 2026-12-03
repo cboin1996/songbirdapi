@@ -31,7 +31,8 @@ async def assign_missing() -> int:
         for song in rows.scalars().all():
             await albums.assign_album(db, song)
             assigned += song.album_id is not None
-        await db.commit()
+            # One song's locks at a time.
+            await db.commit()
         return assigned
 
 

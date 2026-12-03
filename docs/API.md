@@ -32,6 +32,7 @@ All endpoints require `admin` (the router has `dependencies=[Depends(require_adm
 | `GET` | `/stats` | System-level metrics for the admin dashboard |
 | `GET` | `/edit-jobs` | Paginated edit-job inspector |
 | `GET` | `/errors` | Paginated `error_logs` viewer |
+| `POST` | `/albums/{album_id}/merge` | Body `{into}`: move the album's songs and share links onto `into` and delete it. `{survivor_id, songs_moved, share_links_moved}`; 400 into itself, 404 either gone. Files are retagged in the background |
 
 ## library — `/v1/library` (`routers/library.py`)
 
@@ -164,10 +165,12 @@ Song links last 7 days; links that expired over a day ago are deleted when the n
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `GET` | `?q=&limit=&offset=` | cookie | Albums you can see (a public song, or one in your library), by name |
-| `GET` | `/{album_id}` | cookie | The catalog list: your songs on it, then public ones you don't have |
+| `GET` | `?q=&limit=&offset=&album_artist=&track_artist=` | cookie | Albums you can see (a public song, or one in your library), by name. Given the artists, `key_match` is the album a song tagged `q` would land on, however spelled |
+| `GET` | `/{album_id}` | cookie | The catalog list: your songs on it, then public ones you don't have. An id merged away answers with the album it went into |
 | `GET` | `/{album_id}/missing` | cookie | iTunes tracks no song stands for. Lookups: 5 s limit, cached 1 h (a failure 60 s), 4 at once |
 | `POST` | `/{album_id}/library` | cookie | Add the catalog songs you don't have; `{added}` |
+
+`track_count`: the iTunes album's. An album with no provider stores none; these routes report one from its listed songs' `trackCount` tags when they agree (per disc: counts are added up, every disc needs a song, no disc holds more songs than its count or one twice), else null. An iTunes album first seen through a multi-disc song stores none until the missing-tracks check.
 
 ## version (`routers/version.py`)
 
@@ -180,6 +183,10 @@ Song links last 7 days; links that expired over a day ago are deleted when the n
 For request bodies, response models, status codes, validation rules, and field types, **always check `/docs`**. Pydantic models in each router (`LoginBody`, `DownloadBody`, `EditJobResponse`, etc.) are exported into the OpenAPI document at runtime.
 
 ## Migrations in this release
+
+Two Alembic revisions for album merges: `7b1e4c2a9d10` (`albums.match_key`, what spellings of one album share) and `9c3d5e7f1a22` (`album_merges`, so old ids resolve and old spellings follow). See `DEPLOYMENT.md`.
+
+### Albums and collection sharing
 
 Three Alembic revisions for albums and collection sharing, in order: `e6dca15b60a0` (albums, and `songs.album_id` filled from the tags), `3155a2a9473d` (album search index), `383f81162757` (share links to albums and playlists). See `DEPLOYMENT.md`.
 

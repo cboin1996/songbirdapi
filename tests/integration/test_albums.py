@@ -10,11 +10,12 @@ import os
 import time
 import uuid
 
+import eyed3
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
 from sqlalchemy import select
-from songbirdapi import crud
+from songbirdapi import albums, crud
 from songbirdapi.models import Album, Role, Song, User
 from songbirdapi.routes import (
     DOWNLOAD,
@@ -38,6 +39,7 @@ from songbirdapi.security import hash_password
 from songbirdapi.settings import SongbirdServerConfig
 
 from .conftest import _TestingSession
+from .test_imports import MINIMAL_MP3
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -95,7 +97,8 @@ async def songs(listener):
     """Factory for songs owned by the listener and in their library."""
     made: list[Song] = []
 
-    async def make() -> Song:
+    async def make(user=None) -> Song:
+        user = user or listener
         suffix = uuid.uuid4().hex
         path = f"/tmp/albums-{suffix}.mp3"
         open(path, "wb").close()
@@ -104,12 +107,12 @@ async def songs(listener):
                 uuid=str(uuid.uuid4()),
                 url=f"https://example.com/{suffix}",
                 file_path=path,
-                owner_id=listener.id,
+                owner_id=user.id,
                 # Explicit, so "the oldest" duplicate is the one made first.
                 created_at=datetime.now(timezone.utc),
             )
             await crud.insert_song(db, song)
-            await crud.add_to_library(db, listener.id, song.uuid)
+            await crud.add_to_library(db, user.id, song.uuid)
         made.append(song)
         return song
 
@@ -153,6 +156,28 @@ async def album_exists(album_id: str) -> bool:
 # --- matching -----------------------------------------------------------------
 
 
+async def test_a_plain_album_reports_the_track_count_its_tags_agree_on(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    name = f"Tagged {uuid.uuid4().hex[:6]}"
+    await tag(
+        test_client,
+        cookies,
+        a,
+        collectionName=name,
+        collectionId="",
+        trackName="One",
+        trackCount=9,
+    )
+    found = await test_client.get(ALBUMS, params={"q": name}, cookies=cookies)
+    (album,) = found.json()["items"]
+    assert (album["track_count"], album["song_count"]) == (9, 1)
+    async with _TestingSession() as db:
+        assert (await db.get(Album, album["id"])).track_count is None
+
+
 async def test_same_itunes_id_is_one_album_whatever_the_name_says(
     test_client, listener, songs
 ):
@@ -175,17 +200,42 @@ async def test_same_itunes_id_is_one_album_whatever_the_name_says(
     assert lib[a.uuid]["album"]["track_count"] == 10
 
 
+async def test_a_multi_disc_songs_count_is_not_stored_as_an_itunes_albums(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    await tag(
+        test_client,
+        cookies,
+        a,
+        collectionName=f"Box {uuid.uuid4().hex[:6]}",
+        collectionId=itunes_id(),
+        trackCount=16,
+        discNumber=2,
+        discCount=4,
+    )
+    lib = await library(test_client, cookies)
+    assert lib[a.uuid]["album"]["track_count"] is None
+
+
 async def test_empty_and_zero_ids_are_not_provider_ids(test_client, listener, songs):
     cookies = await login(test_client, listener)
     a, b, c = await songs(), await songs(), await songs()
     name = f"Bootleg {uuid.uuid4().hex[:6]}"
     await tag(test_client, cookies, a, collectionName=name, collectionId="")
     await tag(test_client, cookies, b, collectionName=name, collectionId="0")
-    await tag(test_client, cookies, c, collectionName=name, collectionId="98765")
+    # A real id, on another name so it can't take over the plain album.
+    await tag(
+        test_client, cookies, c, collectionName=f"{name} (Live)", collectionId="98765"
+    )
     lib = await library(test_client, cookies)
     assert lib[a.uuid]["album_id"] == lib[b.uuid]["album_id"]
-    assert lib[a.uuid]["album_id"] != lib[c.uuid]["album_id"]
-    assert lib[a.uuid]["album"]["track_count"] is None
+    async with _TestingSession() as db:
+        plain = await db.get(Album, lib[a.uuid]["album_id"])
+        real = await db.get(Album, lib[c.uuid]["album_id"])
+    assert (plain.provider, plain.provider_id, plain.track_count) == (None, None, None)
+    assert (real.provider, real.provider_id) == ("itunes", "98765")
 
 
 async def test_name_and_artist_match_ignores_case_and_spaces(
@@ -317,6 +367,341 @@ async def test_concurrent_tags_of_a_new_album_make_one_album(test_client, monkey
     finally:
         async with _TestingSession() as db:
             await albums.prune_album(db, ids[0])
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (("Home Tapes", "The Eagles"), ("home tapes", "Eagles")),
+        (("Sigh No More", "Mumford & Sons"), ("Sigh No More", "Mumford and Sons")),
+        (("I Love You.", "Neighbourhood"), ("I Love You", "Neighbourhood")),
+        (("Bouquet - EP", "Smokers"), ("Bouquet", "Smokers")),
+        (("Bouquet - Single", "Smokers"), ("Bouquet", "Smokers")),
+        (("Café Hits: Greatest", "Ens"), ("Cafe Hits - Greatest", "Ens")),
+    ],
+)
+async def test_spellings_of_one_album_share_it(
+    test_client, listener, songs, first, second
+):
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    suffix = uuid.uuid4().hex[:6]
+    for song, (name, artist) in ((a, first), (b, second)):
+        await tag(
+            test_client,
+            cookies,
+            song,
+            collectionName=name,
+            artistName=f"{artist} {suffix}",
+        )
+    lib = await library(test_client, cookies)
+    assert lib[a.uuid]["album_id"] == lib[b.uuid]["album_id"]
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("Bangerz", "Bangerz (Deluxe Version)"),
+        ("+", "\u00f7"),
+        ("\u304c", "\u304b"),
+        ("\u041c\u043e\u0440\u0435", "\u0413\u043e\u0440\u0435"),
+    ],
+)
+async def test_different_albums_stay_apart(test_client, listener, songs, first, second):
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    artist = f"Apart {uuid.uuid4().hex[:6]}"
+    await tag(test_client, cookies, a, collectionName=first, artistName=artist)
+    await tag(test_client, cookies, b, collectionName=second, artistName=artist)
+    lib = await library(test_client, cookies)
+    assert lib[a.uuid]["album_id"] != lib[b.uuid]["album_id"]
+
+
+async def test_of_two_albums_already_split_by_spelling_the_oldest_takes_new_songs(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a, b, c = await songs(), await songs(), await songs()
+    suffix = uuid.uuid4().hex[:6]
+    await tag(
+        test_client, cookies, a, collectionName="Split", artistName=f"Old {suffix}"
+    )
+    await tag(
+        test_client, cookies, b, collectionName="Other", artistName=f"Old {suffix}"
+    )
+    lib = await library(test_client, cookies)
+    # As albums made before keys existed: two spellings, two rows. The one
+    # written second is the older, so age decides, not insert order.
+    async with _TestingSession() as db:
+        other = await db.get(Album, lib[b.uuid]["album_id"])
+        first = await db.get(Album, lib[a.uuid]["album_id"])
+        other.name, other.match_key = "Split.", first.match_key
+        other.created_at = datetime(2001, 1, 1, tzinfo=timezone.utc)
+        await db.commit()
+    await tag(
+        test_client, cookies, c, collectionName="split", artistName=f"Old {suffix}"
+    )
+    lib = await library(test_client, cookies)
+    assert lib[c.uuid]["album_id"] == lib[b.uuid]["album_id"]
+
+
+async def test_concurrent_tags_of_spellings_of_a_new_album_make_one_album(test_client):
+    from songbirdapi import albums
+
+    suffix = uuid.uuid4().hex[:8]
+    names = [f"Rush {suffix}", f"rush {suffix}.", f"The Rush {suffix}"]
+
+    async def one(name: str) -> str:
+        async with _TestingSession() as db:
+            album_id = await albums.find_or_create_album(
+                db, {"collectionName": name, "artistName": "Band", "collectionId": ""}
+            )
+            await db.commit()
+            return album_id
+
+    ids = await asyncio.wait_for(asyncio.gather(*(one(n) for n in names * 2)), 20)
+    try:
+        assert len(set(ids)) == 1
+    finally:
+        async with _TestingSession() as db:
+            await albums.prune_album(db, ids[0])
+
+
+# --- joining iTunes albums by name ---------------------------------------------
+
+
+def itunes_id() -> str:
+    return str(100_000_000 + uuid.uuid4().int % 800_000_000)
+
+
+async def test_a_song_with_no_itunes_id_joins_the_itunes_album_and_takes_its_tags(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    suffix, pid = uuid.uuid4().hex[:6], itunes_id()
+    await tag(
+        test_client,
+        cookies,
+        a,
+        collectionName=f"Night Drive {suffix}",
+        artistName="The Ones",
+        collectionId=pid,
+    )
+    with open(b.file_path, "wb") as f:
+        f.write(MINIMAL_MP3)
+    spelled = dict(collectionName=f"night drive {suffix}.", artistName="Ones")
+    await tag(test_client, cookies, b, **spelled)
+    lib = await library(test_client, cookies)
+    assert lib[b.uuid]["album_id"] == lib[a.uuid]["album_id"]
+    stored = lib[b.uuid]["properties"]
+    assert stored["collectionName"] == f"Night Drive {suffix}"
+    assert stored["collectionArtistName"] == "The Ones"
+    assert stored["collectionId"] == pid
+    await albums.file_writes_done()
+    written = eyed3.load(b.file_path).tag
+    assert (written.album, written.album_artist) == (
+        f"Night Drive {suffix}",
+        "The Ones",
+    )
+    # Saving the stamped tags again leaves it there.
+    await tag(test_client, cookies, b, **stored)
+    lib = await library(test_client, cookies)
+    assert lib[b.uuid]["album_id"] == lib[a.uuid]["album_id"]
+
+
+async def test_of_two_itunes_albums_with_one_name_the_oldest_is_joined(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a, b, c = await songs(), await songs(), await songs()
+    name = f"Twice {uuid.uuid4().hex[:6]}"
+    await tag(test_client, cookies, a, collectionName=name, collectionId=itunes_id())
+    await tag(test_client, cookies, b, collectionName=name, collectionId=itunes_id())
+    lib = await library(test_client, cookies)
+    assert lib[a.uuid]["album_id"] != lib[b.uuid]["album_id"]
+    # The one written second is the older: age decides, not the order rows went in.
+    async with _TestingSession() as db:
+        older = await db.get(Album, lib[b.uuid]["album_id"])
+        older.created_at = datetime(2001, 1, 1, tzinfo=timezone.utc)
+        await db.commit()
+    await tag(test_client, cookies, c, collectionName=name)
+    lib = await library(test_client, cookies)
+    assert lib[c.uuid]["album_id"] == lib[b.uuid]["album_id"]
+
+
+async def test_another_users_private_itunes_album_is_not_joined(
+    test_client, listener, songs, other_listener
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    name = f"Secret {uuid.uuid4().hex[:6]}"
+    pid = itunes_id()
+    # Private to the listener: owned and only in their library.
+    await tag(test_client, cookies, a, collectionName=name, collectionId=pid)
+    theirs = await songs(other_listener)
+    test_client.cookies.clear()
+    other = await login(test_client, other_listener)
+    await tag(test_client, other, theirs, collectionName=name)
+    mine = (await library(test_client, other))[theirs.uuid]
+    assert mine["properties"]["collectionId"] == ""
+    test_client.cookies.clear()
+    assert mine["album_id"] != (await library(test_client, cookies))[a.uuid]["album_id"]
+
+
+async def test_tagging_a_song_of_a_plain_album_from_itunes_turns_it_into_that_album(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    name, pid = f"Imported {uuid.uuid4().hex[:6]}", itunes_id()
+    await tag(test_client, cookies, a, collectionName=name)
+    await tag(test_client, cookies, b, collectionName=name)
+    before = (await library(test_client, cookies))[a.uuid]["album_id"]
+    await tag(
+        test_client, cookies, a, collectionName=name, collectionId=pid, trackCount=12
+    )
+    lib = await library(test_client, cookies)
+    assert lib[a.uuid]["album_id"] == lib[b.uuid]["album_id"] == before
+    assert lib[b.uuid]["album"]["track_count"] == 12
+    async with _TestingSession() as db:
+        assert (await db.get(Album, before)).provider_id == pid
+
+
+async def test_promotion_keeps_the_albums_name(test_client, listener, songs):
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    name = f"Kept {uuid.uuid4().hex[:6]}"
+    await tag(test_client, cookies, a, collectionName=name)
+    await tag(
+        test_client,
+        cookies,
+        b,
+        collectionName=f"{name.upper()}.",
+        collectionId=itunes_id(),
+    )
+    lib = await library(test_client, cookies)
+    assert lib[b.uuid]["album_id"] == lib[a.uuid]["album_id"]
+    assert lib[a.uuid]["album"]["name"] == name
+
+
+async def test_another_users_private_plain_album_is_not_taken_over(
+    test_client, listener, songs, other_listener
+):
+    cookies = await login(test_client, listener)
+    mine = await songs()
+    name = f"Mine {uuid.uuid4().hex[:6]}"
+    await tag(test_client, cookies, mine, collectionName=name)
+    before = (await library(test_client, cookies))[mine.uuid]["album_id"]
+    theirs = await songs(other_listener)
+    test_client.cookies.clear()
+    other = await login(test_client, other_listener)
+    await tag(
+        test_client,
+        other,
+        theirs,
+        collectionName=f"{name}\u202e!",
+        collectionId=itunes_id(),
+    )
+    assert (await library(test_client, other))[theirs.uuid]["album_id"] != before
+    async with _TestingSession() as db:
+        album = await db.get(Album, before)
+        assert (album.name, album.provider, album.provider_id) == (name, None, None)
+    # Saving my song again leaves it, and its tags, alone.
+    test_client.cookies.clear()
+    cookies = await login(test_client, listener)
+    await tag(test_client, cookies, mine, collectionName=name)
+    row = (await library(test_client, cookies))[mine.uuid]
+    assert row["album_id"] == before
+    assert row["properties"]["collectionId"] == ""
+
+
+async def test_invisible_direction_marks_are_dropped_from_album_names(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a = await songs()
+    name = f"Plain {uuid.uuid4().hex[:6]}"
+    await tag(test_client, cookies, a, collectionName=f"\u202e{name}\u200b")
+    assert (await library(test_client, cookies))[a.uuid]["album"]["name"] == name
+
+
+async def test_an_album_an_older_api_wrote_without_a_key_is_found_and_keyed(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    name = f"Keyless {uuid.uuid4().hex[:6]}"
+    await tag(test_client, cookies, a, collectionName=name, artistName="Old")
+    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+    async with _TestingSession() as db:
+        (await db.get(Album, album_id)).match_key = ""
+        await db.commit()
+    await tag(test_client, cookies, b, collectionName=name, artistName="Old")
+    assert (await library(test_client, cookies))[b.uuid]["album_id"] == album_id
+    async with _TestingSession() as db:
+        album = await db.get(Album, album_id)
+        assert album.match_key == albums.match_key(name, "Old")
+
+
+async def test_a_private_song_joining_a_public_itunes_album_stays_private(
+    test_client, listener, songs, other_listener
+):
+    cookies = await login(test_client, listener)
+    shared = await songs()
+    name, pid = f"Shared {uuid.uuid4().hex[:6]}", itunes_id()
+    await tag(test_client, cookies, shared, collectionName=name, collectionId=pid)
+    await publish(shared.uuid)
+    mine = await songs()
+    await tag(test_client, cookies, mine, collectionName=name.lower())
+    row = (await library(test_client, cookies))[mine.uuid]
+    assert (
+        row["album_id"]
+        == (await library(test_client, cookies))[shared.uuid]["album_id"]
+    )
+    assert (await saved(mine.uuid)).owner_id == listener.id
+    test_client.cookies.clear()
+    other = await login(test_client, other_listener)
+    listed = await catalog(test_client, other, row["album_id"])
+    assert mine.uuid not in {s["uuid"] for s in listed["songs"]}
+
+
+async def test_a_public_song_does_not_join_an_itunes_album_of_private_songs(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    private = await songs()
+    name, pid = f"Hidden {uuid.uuid4().hex[:6]}", itunes_id()
+    await tag(test_client, cookies, private, collectionName=name, collectionId=pid)
+    public = await songs()
+    await publish(public.uuid)
+    # As an admin's retag of a shared song does.
+    async with _TestingSession() as db:
+        row = await db.get(Song, public.uuid)
+        row.properties = props(collectionName=name)
+        await albums.assign_album(db, row)
+        await db.commit()
+    lib = await library(test_client, cookies)
+    assert lib[public.uuid]["album_id"] != lib[private.uuid]["album_id"]
+    assert lib[public.uuid]["properties"]["collectionId"] == ""
+
+
+async def test_a_stamp_rolled_back_leaves_the_file_alone(test_client, listener, songs):
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    name, pid = f"Rolled {uuid.uuid4().hex[:6]}", itunes_id()
+    await tag(test_client, cookies, a, collectionName=name, collectionId=pid)
+    with open(b.file_path, "wb") as f:
+        f.write(MINIMAL_MP3)
+    async with _TestingSession() as db:
+        row = await db.get(Song, b.uuid)
+        row.properties = props(collectionName=name.lower())
+        await albums.assign_album(db, row)
+        assert row.properties["collectionId"] == pid
+        await db.rollback()
+    await albums.file_writes_done()
+    written = eyed3.load(b.file_path).tag
+    assert written is None or written.album != name
 
 
 # --- moves and clean-up -------------------------------------------------------
@@ -702,7 +1087,14 @@ async def test_search_shows_in_library_x_of_y_or_a_song_count(
         trackName="B",
         trackNumber=2,
     )
-    await tag(test_client, cookies, c, collectionName=f"Tape {word}", trackName="C")
+    await tag(
+        test_client,
+        cookies,
+        c,
+        collectionName=f"Tape {word}",
+        trackName="C",
+        trackCount=0,
+    )
 
     items = {r["name"]: r for r in (await search(test_client, cookies, word))["items"]}
     assert items[f"Store {word}"]["in_library_count"] == 2
@@ -1023,8 +1415,10 @@ async def test_an_album_with_no_provider_is_matched_by_name_and_artist(
     assert body["missing"][0]["collectionName"] == name
     assert body["missing"][0]["collectionArtistName"] == "Band"
     assert body["missing"][0]["collectionId"] == ""
-    # A guess changes nothing stored.
-    assert body["album"]["track_count"] is None
+    # A guess changes nothing stored; the count reported is the song's own tag.
+    assert body["album"]["track_count"] == 10
+    async with _TestingSession() as db:
+        assert (await db.get(Album, album_id)).track_count is None
     assert body["album"]["provider"] is None
 
 
@@ -1167,6 +1561,78 @@ async def test_store_albums_are_matched_to_albums_on_songbird(
     other = await login(test_client, other_listener)
     body = (await test_client.post(f"{ALBUMS}/match", json=asked, cookies=other)).json()
     assert body["matches"] == []
+
+
+async def test_a_store_album_spelled_differently_is_on_songbird(
+    test_client, listener, songs
+):
+    cookies = await login(test_client, listener)
+    suffix = uuid.uuid4().hex[:8]
+    s = await songs()
+    await tag(
+        test_client,
+        cookies,
+        s,
+        collectionName=f"Babel {suffix}",
+        artistName="Mumford and Sons",
+    )
+    album_id = (await library(test_client, cookies))[s.uuid]["album_id"]
+    asked = {
+        "items": [
+            {
+                "provider_id": "321",
+                "name": f"Babel {suffix}",
+                "artist": "Mumford & Sons",
+            }
+        ]
+    }
+    body = (
+        await test_client.post(f"{ALBUMS}/match", json=asked, cookies=cookies)
+    ).json()
+    assert [m["album_id"] for m in body["matches"]] == [album_id]
+
+
+async def test_a_plain_album_finds_its_itunes_album_and_tracks_despite_spelling(
+    test_client, listener, songs, store
+):
+    cookies = await login(test_client, listener)
+    name = f"Tape {uuid.uuid4().hex[:8]}"
+    album_id = await _tape(test_client, cookies, songs, name)
+    pid = _provider_id()
+    store.found = [_itunes_album(pid, f"The {name}.", "band", 2)]
+    # Numberless on iTunes, so only the name can say "One" is here.
+    store.tracks[pid] = [_itunes_track(0, "One!", pid), _itunes_track(2, "Two", pid)]
+
+    body = (await test_client.get(album_missing_path(album_id), cookies=cookies)).json()
+
+    assert body["match"]["provider_id"] == pid
+    assert [t["trackName"] for t in body["missing"]] == ["Two"]
+
+
+async def test_album_search_names_the_album_a_spelling_would_join(
+    test_client, listener, other_listener, songs
+):
+    cookies = await login(test_client, listener)
+    suffix = uuid.uuid4().hex[:8]
+    s = await songs()
+    await tag(
+        test_client, cookies, s, collectionName=f"Bouquet {suffix}", artistName="Band"
+    )
+    album_id = (await library(test_client, cookies))[s.uuid]["album_id"]
+    typed = {"q": f"bouquet {suffix} - EP", "track_artist": "The Band feat. X"}
+
+    body = (await test_client.get(ALBUMS, params=typed, cookies=cookies)).json()
+    assert body["key_match"]["id"] == album_id
+
+    for params, who in (
+        ({**typed, "q": f"Bouquet {suffix} (Live)"}, listener),
+        ({"q": f"Bouquet {suffix}"}, listener),
+        (typed, other_listener),
+    ):
+        test_client.cookies.clear()
+        theirs = await login(test_client, who)
+        body = (await test_client.get(ALBUMS, params=params, cookies=theirs)).json()
+        assert body["key_match"] is None
 
 
 async def test_missing_tracks_of_another_users_private_album_is_404(
@@ -1369,6 +1835,94 @@ async def test_an_import_lands_on_its_album(test_client, admin_user, monkeypatch
         ] == name
     finally:
         await cleanup(job["song_id"])
+
+
+async def test_an_import_with_no_itunes_id_joins_the_itunes_album(
+    test_client, admin_user, songs, monkeypatch
+):
+    name, pid = f"Joined {uuid.uuid4().hex[:8]}", itunes_id()
+    cookies = await login(test_client, admin_user)
+    first = await songs(admin_user)
+    await tag(
+        test_client,
+        cookies,
+        first,
+        collectionName=name,
+        collectionId=pid,
+        artistName="Band",
+    )
+    album_id = (await library(test_client, cookies))[first.uuid]["album_id"]
+    _fake_tags(monkeypatch, name.lower() + ".")
+    resp = await test_client.post(
+        IMPORT,
+        files={"file": ("song.mp3", b"ID3audio", "audio/mpeg")},
+        cookies=cookies,
+    )
+    assert resp.status_code == 202, resp.text
+    job = (
+        await test_client.get(import_job_path(resp.json()["job_id"]), cookies=cookies)
+    ).json()
+    assert job["status"] == "done", job
+    try:
+        song = await saved(job["song_id"])
+        assert song.album_id == album_id
+        assert song.properties["collectionName"] == name
+        assert song.properties["collectionId"] == pid
+    finally:
+        await cleanup(job["song_id"])
+
+
+async def test_the_rekey_script_mends_keys_an_older_api_left_empty(
+    test_client, listener, songs
+):
+    from songbirdapi import database
+    from songbirdapi.scripts.rekey_albums import rekey
+
+    cookies = await login(test_client, listener)
+    a = await songs()
+    name = f"Rekey {uuid.uuid4().hex[:8]}"
+    await tag(test_client, cookies, a, collectionName=name, artistName="Band")
+    album_id = (await library(test_client, cookies))[a.uuid]["album_id"]
+    async with _TestingSession() as db:
+        (await db.get(Album, album_id)).match_key = ""
+        await db.commit()
+    database.init_engine(SongbirdServerConfig().postgres_dsn)  # pyright: ignore
+    try:
+        assert await rekey() >= 1
+    finally:
+        await database.dispose_engine()
+    async with _TestingSession() as db:
+        album = await db.get(Album, album_id)
+        assert album.match_key == albums.match_key(name, "Band")
+
+
+async def test_the_rerun_script_joins_songs_to_their_itunes_album(
+    test_client, listener, songs
+):
+    from songbirdapi import database
+    from songbirdapi.scripts.assign_albums import assign_missing
+    from sqlalchemy import update
+
+    cookies = await login(test_client, listener)
+    a, b = await songs(), await songs()
+    name, pid = f"Script {uuid.uuid4().hex[:8]}", itunes_id()
+    await tag(
+        test_client, cookies, a, collectionName=name, collectionId=pid, artistName="B"
+    )
+    async with _TestingSession() as db:
+        await db.execute(
+            update(Song)
+            .where(Song.uuid == b.uuid)
+            .values(properties={"collectionName": name.upper(), "artistName": "B"})
+        )
+        await db.commit()
+    database.init_engine(SongbirdServerConfig().postgres_dsn)  # pyright: ignore
+    try:
+        assert await assign_missing() >= 1
+    finally:
+        await database.dispose_engine()
+    lib = await library(test_client, cookies)
+    assert lib[b.uuid]["album_id"] == lib[a.uuid]["album_id"]
 
 
 async def test_a_download_lands_on_the_album_its_file_names(

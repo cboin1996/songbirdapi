@@ -5,7 +5,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import (
@@ -150,6 +150,31 @@ async def publish_song(
         if song.album_id:
             await albums.name_from_public(db, song.album_id, [song])
         await db.commit()
+
+
+def songs_i_can_see(user_id: str):
+    """The songs a user can find and borrow from: public originals, and every
+    song the user owns. Public edits are reached through their original."""
+    return or_(
+        and_(Song.owner_id.is_(None), Song.parent_song_id.is_(None)),
+        Song.owner_id == user_id,
+    )
+
+
+async def get_song_i_can_see(
+    db: AsyncSession, user_id: str, song_id: str
+) -> Optional[Song]:
+    result = await db.execute(
+        select(Song).where(Song.uuid == song_id, songs_i_can_see(user_id))
+    )
+    return result.scalar_one_or_none()
+
+
+def can_edit(song: Song, user_id: str) -> bool:
+    """A song the user may open in the editor: a public one or their own.
+    No admin bypass: an admin edits another user's private song no more than
+    anyone else."""
+    return song.owner_id is None or song.owner_id == user_id
 
 
 def _owner_filter(user_id: str | None):
@@ -485,6 +510,9 @@ async def child_ref_count(
 async def delete_song(db: AsyncSession, song_id: str) -> None:
     import os
 
+    from .artwork import art_dir, remove_art_dir
+    from .settings import SongbirdServerConfig
+
     song = await get_song(db, song_id)
     if not song:
         return
@@ -498,6 +526,20 @@ async def delete_song(db: AsyncSession, song_id: str) -> None:
             os.remove(song.file_path)
         except OSError:
             pass
+    # Copies made before art was copied per song point at their source's art
+    # folder: keep a folder another song still uses.
+    artwork_dir = SongbirdServerConfig().artwork_dir  # pyright: ignore
+    folder = art_dir(song_id, artwork_dir) + os.sep
+    in_use = await db.execute(
+        select(func.count()).where(
+            or_(
+                Song.artwork_thumb.startswith(folder, autoescape=True),
+                Song.artwork_full.startswith(folder, autoescape=True),
+            )
+        )
+    )
+    if in_use.scalar_one() == 0:
+        remove_art_dir(song_id, artwork_dir)
 
 
 # --- plays / downloads ---
@@ -820,6 +862,7 @@ async def update_edit_job(
     status: EditJobStatus,
     result_song_id: str | None = None,
     error: str | None = None,
+    artwork_failed: bool | None = None,
 ) -> None:
     job = await get_edit_job(db, job_id)
     if not job:
@@ -830,6 +873,8 @@ async def update_edit_job(
         job.result_song_id = result_song_id
     if error is not None:
         job.error = error
+    if artwork_failed is not None:
+        job.artwork_failed = artwork_failed
     await db.commit()
 
 

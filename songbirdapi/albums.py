@@ -572,11 +572,12 @@ def tags_for_album(album: Album) -> dict:
     }
 
 
-def tags_for_new_album(name: str, artist: str) -> dict:
+def tags_for_new_album(name: str, artist: str, provider_id: str | None = None) -> dict:
+    """A new album's tags; an album picked from iTunes keeps its collection id."""
     return {
         "collectionName": clean(name),
         "collectionArtistName": clean(artist),
-        "collectionId": "",
+        "collectionId": provider_id or "",
     }
 
 

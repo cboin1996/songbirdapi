@@ -67,9 +67,9 @@ Cross-device hint of which songs the user wants kept offline. Storage of the act
 | `GET` | `/explore` | cookie | Aggregated play/download/library counts; `window=day|week|all` |
 | `GET` | `/{id}` | cookie | Single song with properties + artwork flag |
 | `POST` | `/{id}/play` | cookie | Record a play event (`song_plays`); UI fires after 30 s of continuous play |
-| `GET` | `/{id}/artwork/{size}` | cookie | Stream cached `thumb.jpg` or `full.jpg` |
+| `GET` | `/{id}/artwork/{size}` | cookie | Stream cached `thumb.jpg` or `full.jpg`; with none cached, redirect to the song's iTunes art, only when `artworkUrl100` is https on `*.mzstatic.com` (else 404) |
 | `GET` | `/{id}/artwork/{size}/{version}` | none | Same art at a versioned URL. `version` is the song's `artwork_updated_at` (0 for the original). The current art is served whatever the version, so a stale URL still shows a picture. Cached art answers `Cache-Control: private, max-age=31536000, immutable`; a redirect to the iTunes art is not immutable. Web clients build this URL from `artwork_updated_at` (`/library`, `/explore`, playlists, drafts, `/download`, share). |
-| `POST` | `/{id}/artwork` | cookie | Upload artwork bytes (validated magic bytes; resized via Pillow) |
+| `POST` | `/{id}/artwork` | cookie | Upload artwork bytes (10 MB; an unknown image type is 400; an image over 40 megapixels or that won't decode is 422). The editor no longer calls it. |
 
 ## properties — `/v1/properties` (`routers/properties.py`)
 
@@ -81,7 +81,7 @@ All endpoints require `cookie` (declared on the router).
 | `GET` | `` | List songs (paginated) for the tagging UI |
 | `GET` | `/{song_id}/eligible` | Detailed eligibility — community publish bar, used by editor & library |
 | `GET` | `/{id}` | Get one song's properties |
-| `PUT` | `` | Update a song's `properties`; triggers background artwork fetch. **Retag rule:** the first tag sets `tagged_at`; after that, only the owner or an admin may retag. A non-admin may first-tag an owner-less song (the claim is atomic: of two racing first tags, one gets 200 and the other 403 "Only an admin can retag a shared song"). Publishing a song counts as a tag. |
+| `PUT` | `` | Update a song's `properties`; triggers background artwork fetch. A changed `artworkUrl100` must be https and not a private address (else 422); the API's own art URL counts as unchanged. The art is fetched safely (see edit), stored, and embedded in the file; the taggers never fetch. **Retag rule:** the first tag sets `tagged_at`; after that, only the owner or an admin may retag. A non-admin may first-tag an owner-less song (the claim is atomic: of two racing first tags, one gets 200 and the other 403 "Only an admin can retag a shared song"). Publishing a song counts as a tag. |
 
 ## download — `/v1/download` (`routers/downloads.py`)
 
@@ -104,7 +104,11 @@ All endpoints require `cookie`.
 | `DELETE` | `/songs/{id}/draft` | cookie | Delete a draft |
 | `GET` | `/jobs/{job_id}` | cookie | Poll job status (`pending → processing → done | failed | duplicate`) |
 
-Edit params: `trim_start`, `trim_end`, `volume`, `fades[]`, `cuts[]` (with optional per-cut `fade_in`/`fade_out`), `speed` (atempo-chained for values outside `[0.5, 2.0]`), `normalize` (`dynaudnorm`). Non-overwrite edits create a new song with `parent_song_id` pointing back. Admin-only `overwrite=True` swaps the source file atomically via a `.tmp` rename.
+Edit params: `trim_start`, `trim_end`, `volume`, `fades[]`, `cuts[]` (with optional per-cut `fade_in`/`fade_out`), `speed` (atempo-chained for values outside `[0.5, 2.0]`), `normalize` (`dynaudnorm`), `properties_overrides`, `album` (`id`, or `name` + `artist` + optional iTunes `provider_id`), `artwork`. Non-overwrite edits create a new song with `parent_song_id` pointing back. Admin-only `overwrite=True` swaps the source file atomically via a `.tmp` rename.
+
+The edit and draft routes answer 404 for a song the caller can't see (public, or the caller's own; no admin bypass).
+
+**Artwork.** `artwork` is `{"source": "url", "value": <https image URL>}` or `{"source": "song", "value": <song id>}` (a song the caller can see: public originals and the caller's own; its cached art is copied). Without it, a changed `artworkUrl100` in `properties_overrides` is the URL choice; the API's own art URL (no scheme, or a `/v1/` path) counts as unchanged. A URL that isn't https, or names localhost or a private address, is 422 at request time. The fetch resolves DNS and refuses loopback, private, link-local, ULA and CGNAT addresses, connects to the checked address, follows at most 3 redirects (each checked), with 3 s connect / 10 s read timeouts and a 10 MB cap; images over 40 megapixels are refused. The result song's art gets a new `artwork_updated_at` and `artworkUrl100` becomes the URL (URL choice) or the chosen song's value (song choice). Every save writes the tags and the stored art into the file. If the art step fails the save still completes with the previous art, and the job reports `artwork_failed: true`.
 
 ## import — `/v1/import` (`routers/imports.py`)
 
@@ -183,6 +187,10 @@ Song links last 7 days; links that expired over a day ago are deleted when the n
 For request bodies, response models, status codes, validation rules, and field types, **always check `/docs`**. Pydantic models in each router (`LoginBody`, `DownloadBody`, `EditJobResponse`, etc.) are exported into the OpenAPI document at runtime.
 
 ## Migrations in this release
+
+One Alembic revision: `b4e2a7c9d311` adds `edit_jobs.artwork_failed` (false by default).
+
+### Album merges
 
 Two Alembic revisions for album merges: `7b1e4c2a9d10` (`albums.match_key`, what spellings of one album share) and `9c3d5e7f1a22` (`album_merges`, so old ids resolve and old spellings follow). See `DEPLOYMENT.md`.
 

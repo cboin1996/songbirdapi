@@ -88,6 +88,9 @@ jobs:
       - name: Create required directories
         run: mkdir -p data/downloads
 
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Integration tests
         env:
           ENV: test

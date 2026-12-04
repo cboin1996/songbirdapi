@@ -12,6 +12,7 @@ from songbirdcore.models.itunes_api import ItunesApiAlbumKeys, ItunesApiSongMode
 from songbirdcore.models.modes import Modes
 
 from songbirdapi import crud
+from ..artwork import UnsafeUrl, check_url, is_api_art_url
 from ..crud import _is_publish_eligible, _get_missing_fields
 from ..database import session_scope
 from ..dependencies import get_current_user, get_db, load_settings
@@ -162,14 +163,21 @@ class TagBody(BaseModel):
     as_original: bool = False
 
 
-async def _cache_artwork(song_id: str, itunes_url: str) -> None:
-    from ..artwork import fetch_and_store_artwork
-    from ..database import session_scope
+async def _cache_artwork(song_id: str, itunes_url: str, file_path: str) -> None:
+    """Fetch the tagged art, store it as the song's art and embed it in the
+    file. A failure leaves the song as it was."""
+    from .. import artwork
 
-    thumb, full = await fetch_and_store_artwork(song_id, itunes_url, config.artwork_dir)
-    if thumb or full:
+    try:
+        full, thumb = await artwork.fetch_and_render(itunes_url)
+        paths = await asyncio.to_thread(
+            artwork.write_art, song_id, full, thumb, config.artwork_dir
+        )
         async with session_scope() as db:
-            await crud.update_song_artwork(db, song_id, thumb, full)
+            await crud.update_song_artwork(db, song_id, *paths)
+        await asyncio.to_thread(artwork.embed, file_path, full)
+    except Exception:
+        logger.exception("could not cache artwork for %s", song_id)
 
 
 @router.put("")
@@ -179,7 +187,7 @@ async def put_properties(
     current_user: User = Depends(get_current_user),
 ) -> TagResponse:
     # Open session only for the initial read, release before sync file
-    # tagging (mp3ID3Tagger/m4a_tagger are blocking IO), then re-open for
+    # tagging (the taggers are blocking IO), then re-open for
     # the writes. Holding a session across blocking tagger calls pins a
     # pool connection for hundreds of ms per save and exhausts the pool
     # under concurrent edits.
@@ -198,6 +206,21 @@ async def put_properties(
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=msg
             )
+        existing_artwork_url = (song.properties or {}).get("artworkUrl100") or ""
+        artwork_url = body.properties.artworkUrl100 or ""
+        if is_api_art_url(artwork_url):
+            # The API's own art URL, as an old client sends it: unchanged.
+            artwork_url = existing_artwork_url
+        fetch_art = artwork_url.startswith("https") and (
+            artwork_url != existing_artwork_url or song.artwork_thumb is None
+        )
+        if artwork_url and artwork_url != existing_artwork_url:
+            try:
+                check_url(artwork_url)
+            except UnsafeUrl as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+                )
         # A shared song (no owner) is open to its first tag; after that, and for
         # any song owned by someone else, only an admin may change it. The same
         # rule guards the art, which a tag can replace.
@@ -216,27 +239,16 @@ async def put_properties(
                         detail="Only an admin can retag a shared song",
                     )
         file_path = song.file_path
-        existing_artwork_url = (song.properties or {}).get("artworkUrl100", "")
 
     try:
-        artwork_url = body.properties.artworkUrl100 or ""
-        if not artwork_url.startswith("http"):
-            artwork_url = existing_artwork_url
-
-        ext = os.path.splitext(file_path)[1].lower()
-        if artwork_url.startswith("http"):
-            props_for_tagging = body.properties.model_copy(
-                update={"artworkUrl100": artwork_url}
-            )
-            tagger = itunes.mp3ID3Tagger if ext == ".mp3" else itunes.m4a_tagger
-            result = await asyncio.to_thread(tagger, file_path, props_for_tagging)
-        else:
-            tagger = (
-                itunes.mp3ID3TaggerNoArtwork
-                if ext == ".mp3"
-                else itunes.m4aID3TaggerNoArtwork
-            )
-            result = await asyncio.to_thread(tagger, file_path, body.properties)
+        # The taggers never fetch art: the art is fetched safely below and
+        # embedded once it is stored.
+        tagger = (
+            itunes.mp3ID3TaggerNoArtwork
+            if os.path.splitext(file_path)[1].lower() == ".mp3"
+            else itunes.m4aID3TaggerNoArtwork
+        )
+        result = await asyncio.to_thread(tagger, file_path, body.properties)
 
         if not result:
             raise HTTPException(
@@ -252,6 +264,8 @@ async def put_properties(
 
     props = body.properties.model_dump()
     props["collectionId"] = str(props["collectionId"])
+    if body.properties.artworkUrl100 and is_api_art_url(body.properties.artworkUrl100):
+        props["artworkUrl100"] = existing_artwork_url
 
     async with session_scope() as db:
         await crud.update_song_properties(db, body.song_id, props, mark_tagged=True)
@@ -266,9 +280,7 @@ async def put_properties(
             as_original = body.as_original and current_user.role == Role.admin
             await crud.publish_song(db, body.song_id, as_original=as_original)
 
-    if body.properties.artworkUrl100:
-        background_tasks.add_task(
-            _cache_artwork, body.song_id, body.properties.artworkUrl100
-        )
+    if fetch_art:
+        background_tasks.add_task(_cache_artwork, body.song_id, artwork_url, file_path)
 
     return TagResponse(song_id=body.song_id)

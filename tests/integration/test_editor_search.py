@@ -188,8 +188,14 @@ async def test_song_search_treats_wildcards_literally(
 ):
     cookies = await login(test_client, regular_user)
 
-    resp = await test_client.get(
-        PROPERTIES, params={"query": f"{library['word']}%"}, cookies=cookies
-    )
+    async def search(query: str) -> list:
+        resp = await test_client.get(
+            PROPERTIES, params={"query": query}, cookies=cookies
+        )
+        return resp.json()
 
-    assert resp.json() == []
+    # Punctuation is dropped from words, so a wildcard in a word is no wildcard;
+    # a query of punctuation alone is matched as written.
+    assert await search(f"{library['word']}%") == await search(library["word"])
+    assert await search("%") == []
+    assert await search("_") == []

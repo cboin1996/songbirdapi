@@ -1,11 +1,18 @@
+import uuid
+
 import pytest
 from httpx import AsyncClient
+from songbirdapi import crud
+from sqlalchemy import delete
+from songbirdapi.models import Song
 from songbirdapi.routes import (
     AUTH_LOGIN,
     PROPERTIES,
     PROPERTIES_ITUNES,
     properties_path,
 )
+
+from .conftest import _TestingSession
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -83,6 +90,44 @@ async def test_search_case_insensitive(
     results = resp.json()
     uuids = [r["uuid"] for r in results]
     assert searchable_song.uuid in uuids
+
+
+async def test_search_matches_words_in_any_order_ignoring_punctuation(
+    test_client: AsyncClient, regular_user
+):
+    song = Song(
+        uuid=str(uuid.uuid4()),
+        url="",
+        file_path="/tmp/a-lots-gonna-change.mp3",
+        properties={
+            **_VALID_PROPERTIES,
+            "trackName": "A Lot's Gonna Change",
+            "artistName": "Weyes Blood",
+            "collectionName": "Titanic Rising",
+        },
+    )
+    async with _TestingSession() as db:
+        await crud.insert_song(db, song)
+    cookies = await login(test_client, regular_user)
+
+    async def found(query: str) -> bool:
+        resp = await test_client.get(
+            PROPERTIES, params={"query": query}, cookies=cookies
+        )
+        assert resp.status_code == 200
+        return song.uuid in [r["uuid"] for r in resp.json()]
+
+    try:
+        assert await found("a lots gonna change")
+        assert await found("Weyes Blood lot's")
+        assert await found("lot\u2019s gonna")
+        assert await found("  titanic   CHANGE ")
+        assert not await found("lots gonna stay")
+        assert not await found("%")
+    finally:
+        async with _TestingSession() as db:
+            await db.execute(delete(Song).where(Song.uuid == song.uuid))
+            await db.commit()
 
 
 async def test_search_no_results(test_client: AsyncClient, regular_user):
@@ -265,3 +310,24 @@ async def test_itunes_limit_goes_up_to_200(
         PROPERTIES_ITUNES, params={"query": "x", "limit": 201}, cookies=cookies
     )
     assert over.status_code == 422
+
+
+async def test_itunes_that_does_not_answer_is_a_504(
+    test_client: AsyncClient, regular_user, monkeypatch
+):
+    import threading
+
+    from songbirdapi.routers import properties
+
+    release = threading.Event()
+    monkeypatch.setattr(properties.itunes, "query_api", lambda **_: release.wait(5))
+    monkeypatch.setattr(properties, "ITUNES_TIMEOUT_S", 0.2)
+    cookies = await login(test_client, regular_user)
+    try:
+        resp = await test_client.get(
+            PROPERTIES_ITUNES, params={"query": "x"}, cookies=cookies
+        )
+    finally:
+        release.set()
+
+    assert resp.status_code == 504

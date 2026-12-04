@@ -202,7 +202,9 @@ async def test_versioned_redirect_to_itunes_art_is_not_immutable(
             uuid=str(uuid.uuid4()),
             url=f"https://example.com/{uuid.uuid4().hex}",
             file_path="/tmp/redirect-song.mp3",
-            properties={"artworkUrl100": "https://is1.example.com/a/100x100bb.jpg"},
+            properties={
+                "artworkUrl100": "https://is1-ssl.mzstatic.com/a/100x100bb.jpg"
+            },
         )
         await crud.insert_song(db, song)
     try:
@@ -211,7 +213,9 @@ async def test_versioned_redirect_to_itunes_art_is_not_immutable(
         )
 
         assert resp.status_code == 302
-        assert resp.headers["location"] == "https://is1.example.com/a/200x200bb.jpg"
+        assert (
+            resp.headers["location"] == "https://is1-ssl.mzstatic.com/a/200x200bb.jpg"
+        )
         assert "immutable" not in resp.headers.get("cache-control", "")
     finally:
         async with _TestingSession() as db:

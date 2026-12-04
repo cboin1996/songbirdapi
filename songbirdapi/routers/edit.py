@@ -1,23 +1,31 @@
 import asyncio
+import logging
 import os
-import shutil
 import uuid as _uuid
 from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    UploadFile,
+    status,
+)
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, model_validator
-from songbirdcore import itunes
 from songbirdcore.models.itunes_api import ItunesApiSongModel
 
 from .. import database
 from ..dependencies import get_current_user, get_db, load_settings
 from ..models import EditJobStatus, Role, Song, User
-from .. import albums, crud
-from ..artwork import copy_artwork
+from .. import albums, artwork, crud, file_tags, staging
 from ..editor import apply_edits, _is_lossless_eligible
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _config = load_settings()
+logger = logging.getLogger("uvicorn.error")
 
 router = APIRouter(prefix="/edit", tags=["edit"])
 
@@ -36,16 +44,32 @@ class FadeRange(BaseModel):
 
 
 class AlbumChoice(BaseModel):
-    """The editor's album pick: an existing album, or a new one by name."""
+    """The editor's album pick: an existing album, or a new one by name.
+    A new one picked from iTunes carries its collection id."""
 
     id: str | None = Field(default=None, max_length=64)
     name: str | None = Field(default=None, max_length=500)
     artist: str = Field(default="", max_length=500)
+    provider_id: str | None = Field(default=None, pattern=r"^\d{1,20}$")
 
     @model_validator(mode="after")
     def _id_or_name(self):
         if not self.id and not albums.clean(self.name):
             raise ValueError("an album pick needs an id or a name")
+        return self
+
+
+class ArtworkChoice(BaseModel):
+    """The art a save gives the song: an https image URL, the art of a song
+    the user can see, or an image the user staged."""
+
+    source: Literal["url", "song", "staged"]
+    value: str = Field(min_length=1, max_length=2048)
+
+    @model_validator(mode="after")
+    def _staged_is_a_uuid(self):
+        if self.source == "staged" and not staging.is_staged_id(self.value):
+            raise ValueError("a staged artwork id is a UUID")
         return self
 
 
@@ -59,6 +83,7 @@ class EditParams(BaseModel):
     cuts: list[CutRange] = Field(default_factory=list)
     properties_overrides: dict | None = None
     album: AlbumChoice | None = None
+    artwork: ArtworkChoice | None = None
 
 
 class EditRequest(BaseModel):
@@ -73,27 +98,80 @@ class EditJobResponse(BaseModel):
     result_song_id: str | None = None
     error: str | None = None
     lossless: bool | None = None
+    artwork_failed: bool = False
 
 
-def _retag_file(file_path: str, merged_props: dict) -> None:
-    """Re-tag the file at file_path with the merged properties dict. Raises on failure."""
-    ext = os.path.splitext(file_path)[1].lower()
-    artwork_url = merged_props.get("artworkUrl100") or ""
-    props_for_tagging = ItunesApiSongModel.model_validate(merged_props)
-    if artwork_url.startswith("http"):
-        ok = (
-            itunes.mp3ID3Tagger(file_path, props_for_tagging)
-            if ext == ".mp3"
-            else itunes.m4a_tagger(file_path, props_for_tagging)
-        )
-    else:
-        ok = (
-            itunes.mp3ID3TaggerNoArtwork(file_path, props_for_tagging)
-            if ext == ".mp3"
-            else itunes.m4aID3TaggerNoArtwork(file_path, props_for_tagging)
-        )
-    if not ok:
-        raise RuntimeError("failed to tag file with merged properties")
+def _retag_file(
+    file_path: str, props: dict | None, picture: bytes | None, strict: bool
+) -> None:
+    """Write the song's tags and picture into the file. ffmpeg drops both,
+    so every save writes them back. Tags never fetch art: the picture is
+    the song's stored art. A tag failure raises when `strict` (the user
+    changed the tags), and is logged otherwise."""
+    if props:
+        try:
+            model = ItunesApiSongModel.model_validate(props)
+        except ValueError:
+            if strict:
+                raise
+            logger.warning("not retagging %s: stored tags don't validate", file_path)
+            model = None
+        if model is not None:
+            if not file_tags.tagger_for(file_path)(file_path, model):
+                if strict:
+                    raise RuntimeError("failed to tag file with merged properties")
+                logger.warning("could not retag %s", file_path)
+    if picture:
+        artwork.embed(file_path, picture)
+
+
+class _Art:
+    def __init__(self, full: bytes, thumb: bytes, url: str):
+        self.full = full
+        self.thumb = thumb
+        self.url = url
+
+
+async def _resolve_art(choice: dict, user_id: str) -> _Art:
+    """The chosen art as (full, thumb) JPEG and the artworkUrl100 that goes
+    with it. Raises ArtworkError."""
+    if choice["source"] == "url":
+        full, thumb = await artwork.fetch_and_render(choice["value"])
+        return _Art(full, thumb, artwork.canonical_url(choice["value"]))
+    if choice["source"] == "staged":
+        try:
+            path = staging.path_of(user_id, choice["value"])
+        except ValueError:
+            raise artwork.ArtworkError("not a staged id")
+        data = await asyncio.to_thread(artwork.read_art, path)
+        if data is None:
+            raise artwork.ArtworkError("staged artwork is gone")
+        full, thumb = await artwork.render_async(data)
+        return _Art(full, thumb, "")
+    async with database.session_scope() as db:
+        song = await crud.get_song_i_can_see(db, user_id, choice["value"])
+        if song is None:
+            raise artwork.ArtworkError("artwork song not found")
+        path = song.artwork_full or song.artwork_thumb
+        url = (song.properties or {}).get("artworkUrl100") or ""
+    data = await asyncio.to_thread(artwork.read_art, path)
+    if data is None:
+        raise artwork.ArtworkError("artwork song has no art")
+    full, thumb = await artwork.render_async(data)
+    return _Art(full, thumb, url)
+
+
+def _with_art_url(
+    props: dict | None, art: _Art | None, failed: bool, overrides: dict | None, previous
+) -> dict | None:
+    """The result song's tags: artworkUrl100 names the art it ended up with."""
+    if props is None:
+        return None
+    if art is not None:
+        return {**props, "artworkUrl100": art.url}
+    if failed and overrides and "artworkUrl100" in overrides:
+        return {**props, "artworkUrl100": previous or ""}
+    return props
 
 
 async def _run_edit_job(
@@ -112,7 +190,7 @@ async def _run_edit_job(
         await crud.update_edit_job(db, job_id, EditJobStatus.processing)
 
         source = await crud.get_song(db, source_song_id)
-        if not source:
+        if not source or not crud.can_edit(source, user_id):
             await crud.update_edit_job(
                 db, job_id, EditJobStatus.failed, error="source song not found"
             )
@@ -139,6 +217,7 @@ async def _run_edit_job(
         source_artwork_full = source.artwork_full
         source_parent_song_id = source.parent_song_id
         source_properties = source.properties
+        source_art_url = (source.properties or {}).get("artworkUrl100")
         root_id = source.root_song_id or source.uuid
         if not overwrite and root_id != source_uuid:
             root = await crud.get_song(db, root_id)
@@ -146,32 +225,93 @@ async def _run_edit_job(
         else:
             root_file_path = source_file_path
 
+    # The art step can fail on its own: the save then completes with the
+    # previous art, and the job says so.
+    art: _Art | None = None
+    artwork_failed = False
+    if params.get("artwork"):
+        try:
+            art = await _resolve_art(params["artwork"], user_id)
+        except artwork.ArtworkError as exc:
+            logger.warning("edit job %s: artwork failed: %s", job_id, exc)
+            artwork_failed = True
+        except Exception:
+            # Whatever went wrong, the rest of the save still goes through.
+            logger.exception("edit job %s: artwork failed", job_id)
+            artwork_failed = True
+
+    async def tag(path: str) -> dict | None:
+        """The result's tags, written into `path` with its picture."""
+        base_props = merged_props if merged_props is not None else source_properties
+        final_props = _with_art_url(
+            base_props, art, artwork_failed, prop_overrides, source_art_url
+        )
+        picture = (
+            art.full
+            if art
+            else await asyncio.to_thread(
+                artwork.read_art, source_artwork_full or source_artwork_thumb
+            )
+        )
+        await asyncio.to_thread(
+            _retag_file, path, final_props, picture, merged_props is not None
+        )
+        return final_props
+
     if overwrite:
         dest_path = source_file_path
         base, ext = os.path.splitext(dest_path)
-        tmp_path = f"{base}_tmp{ext}"
+        tmp_path = f"{base}_tmp_{job_id}{ext}"
+        # Each job's own, so two saves of one song can't take each other's art.
+        art_tmp = f".{job_id}.tmp"
+        art_paths: tuple[str, str] | None = None
         try:
             await apply_edits(source_file_path, tmp_path, params)
+            final_props = await tag(tmp_path)
+            if art:
+                art_paths = await asyncio.to_thread(
+                    artwork.write_art,
+                    source_uuid,
+                    art.full,
+                    art.thumb,
+                    _config.artwork_dir,
+                    art_tmp,
+                )
             os.replace(tmp_path, dest_path)
-            if merged_props is not None:
-                await asyncio.to_thread(_retag_file, dest_path, merged_props)
             async with database.session_scope() as db:
-                if merged_props is not None:
+                if final_props is not None and (merged_props is not None or art):
                     await crud.update_song_properties(
-                        db, source_song_id, merged_props, album_id=pinned_album
+                        db, source_song_id, final_props, album_id=pinned_album
                     )
-                    if source_owner_id == user_id and crud._is_publish_eligible(
-                        merged_props, artwork_cached=source_artwork_thumb is not None
-                    ):
-                        await crud.publish_song(
-                            db, source_song_id, as_original=as_original
-                        )
+                if art_paths:
+                    # Files first, then the version that art URLs carry.
+                    artwork.swap_in(art_paths, art_tmp)
+                    await crud.update_song_artwork(db, source_song_id, *art_paths)
+                    art_paths = None
+                if (
+                    (merged_props is not None or art)
+                    and source_owner_id == user_id
+                    and final_props is not None
+                    and crud._is_publish_eligible(
+                        final_props,
+                        artwork_cached=bool(art) or source_artwork_thumb is not None,
+                    )
+                ):
+                    await crud.publish_song(db, source_song_id, as_original=as_original)
+                if art:
+                    await _release_staged(db, user_id, source_song_id, params)
                 await crud.update_edit_job(
-                    db, job_id, EditJobStatus.done, result_song_id=source_song_id
+                    db,
+                    job_id,
+                    EditJobStatus.done,
+                    result_song_id=source_song_id,
+                    artwork_failed=artwork_failed,
                 )
         except Exception as exc:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+            if art_paths:
+                artwork.discard(art_paths, art_tmp)
             async with database.session_scope() as db:
                 await crud.update_edit_job(
                     db, job_id, EditJobStatus.failed, error=str(exc)
@@ -182,19 +322,26 @@ async def _run_edit_job(
         dest_path = os.path.join(_config.downloads_dir, f"{new_uuid}{ext}")
         try:
             await apply_edits(root_file_path, dest_path, params)
-            final_props = (
-                merged_props if merged_props is not None else source_properties
-            )
-            if merged_props is not None:
-                await asyncio.to_thread(_retag_file, dest_path, merged_props)
-            async with database.session_scope() as db:
+            final_props = await tag(dest_path)
+            if art:
                 copy_thumb, copy_full = await asyncio.to_thread(
-                    copy_artwork,
+                    artwork.write_art,
+                    new_uuid,
+                    art.full,
+                    art.thumb,
+                    _config.artwork_dir,
+                )
+                art_version = artwork.next_version(source_artwork_updated_at)
+            else:
+                copy_thumb, copy_full = await asyncio.to_thread(
+                    artwork.copy_artwork,
                     source_artwork_thumb,
                     source_artwork_full,
                     new_uuid,
                     _config.artwork_dir,
                 )
+                art_version = source_artwork_updated_at
+            async with database.session_scope() as db:
                 new_song = Song(
                     uuid=new_uuid,
                     url=source_url,
@@ -202,7 +349,7 @@ async def _run_edit_job(
                     properties=final_props,
                     artwork_thumb=copy_thumb,
                     artwork_full=copy_full,
-                    artwork_updated_at=source_artwork_updated_at,
+                    artwork_updated_at=art_version,
                     parent_song_id=source_song_id,
                     root_song_id=root_id,
                     owner_id=user_id,
@@ -231,16 +378,92 @@ async def _run_edit_job(
                             await db.commit()
 
                 await crud.add_to_library(db, user_id, new_uuid)
+                if art:
+                    await _release_staged(db, user_id, source_song_id, params)
                 await crud.update_edit_job(
-                    db, job_id, EditJobStatus.done, result_song_id=new_uuid
+                    db,
+                    job_id,
+                    EditJobStatus.done,
+                    result_song_id=new_uuid,
+                    artwork_failed=artwork_failed,
                 )
         except Exception as exc:
             if os.path.exists(dest_path):
                 os.remove(dest_path)
+            artwork.remove_art_dir(new_uuid, _config.artwork_dir)
             async with database.session_scope() as db:
                 await crud.update_edit_job(
                     db, job_id, EditJobStatus.failed, error=str(exc)
                 )
+
+
+async def _release_staged(
+    db: AsyncSession, user_id: str, source_song_id: str, params: dict
+) -> None:
+    """After a save used a staged image: the source's draft no longer offers
+    it, and the file goes unless another draft names it."""
+    staged_id = staging.staged_id_of(params)
+    if not staged_id:
+        return
+    draft = await crud.get_edit_draft(db, user_id, source_song_id)
+    if draft is not None and staging.staged_id_of(draft.params) == staged_id:
+        draft.params = {k: v for k, v in draft.params.items() if k != "artwork"}
+        await db.commit()
+    await staging.release(db, user_id, staged_id)
+
+
+def _unprocessable(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail
+    )
+
+
+async def _check_artwork(
+    db: AsyncSession, user_id: str, song: Song, params: dict
+) -> None:
+    """Validate the save's art at request time, in place. A changed
+    artworkUrl100 is a URL choice (unless one was made); the API's own art
+    URL, as old drafts hold it, counts as unchanged."""
+    overrides = params.get("properties_overrides")
+    if overrides and "artworkUrl100" in overrides:
+        new_url = overrides.get("artworkUrl100") or ""
+        current = (song.properties or {}).get("artworkUrl100") or ""
+        if artwork.is_api_art_url(new_url) or new_url == current:
+            overrides.pop("artworkUrl100")
+            params["properties_overrides"] = overrides or None
+        elif new_url:
+            try:
+                artwork.check_url(new_url)
+            except artwork.UnsafeUrl as exc:
+                raise _unprocessable(str(exc))
+            if not params.get("artwork"):
+                params["artwork"] = {"source": "url", "value": new_url}
+    await _check_choice(db, user_id, params.get("artwork"))
+
+
+async def _check_choice(db: AsyncSession, user_id: str, choice: dict | None) -> None:
+    if not choice:
+        return
+    if choice["source"] == "url":
+        try:
+            artwork.check_url(choice["value"])
+        except artwork.UnsafeUrl as exc:
+            raise _unprocessable(str(exc))
+    elif choice["source"] == "staged":
+        # The caller's own file that has since gone passes: the art step then
+        # reports artwork_failed rather than losing the whole save.
+        if staging.is_anothers(user_id, choice["value"]):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="staged artwork not found"
+            )
+    else:
+        other = await crud.get_song_i_can_see(db, user_id, choice["value"])
+        if other is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="artwork song not found"
+            )
+        if not (other.artwork_full or other.artwork_thumb):
+            raise _unprocessable("that song has no artwork")
 
 
 @router.post(
@@ -265,12 +488,13 @@ async def create_edit_job(
         )
 
     song = await crud.get_song(db, id)
-    if not song:
+    if not song or not crud.can_edit(song, current_user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="song not found"
         )
 
     params = body.params.model_dump()
+    await _check_artwork(db, current_user.id, song, params)
     choice = body.params.album
     if choice is not None:
         # The three album tags are written as a set, from the picked album.
@@ -283,7 +507,9 @@ async def create_edit_job(
             album_tags = albums.tags_for_album(album)
             params["album_id"] = album.id
         else:
-            album_tags = albums.tags_for_new_album(choice.name or "", choice.artist)
+            album_tags = albums.tags_for_new_album(
+                choice.name or "", choice.artist, choice.provider_id
+            )
         params["properties_overrides"] = {
             **(params.get("properties_overrides") or {}),
             **album_tags,
@@ -333,8 +559,29 @@ async def get_draft(
     if not draft:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="no draft")
     return DraftResponse(
-        params=EditParams(**draft.params), updated_at=draft.updated_at.isoformat()
+        params=_draft_params(draft.params, current_user.id),
+        updated_at=draft.updated_at.isoformat(),
     )
+
+
+def _draft_params(params: dict, user_id: str) -> EditParams:
+    """A stored draft, reading its artwork tolerantly: one that no longer
+    parses, or a staged image whose file is gone, is dropped."""
+    params = dict(params)
+    choice = params.pop("artwork", None)
+    parsed = EditParams(**params)
+    if choice is None:
+        return parsed
+    try:
+        parsed.artwork = ArtworkChoice.model_validate(choice)
+    except ValueError:
+        logger.warning("draft of %s: dropping unreadable artwork %r", user_id, choice)
+        return parsed
+    if parsed.artwork.source == "staged" and not staging.exists(
+        user_id, parsed.artwork.value
+    ):
+        parsed.artwork = None
+    return parsed
 
 
 @router.put("/songs/{id}/draft", status_code=status.HTTP_204_NO_CONTENT)
@@ -345,10 +592,13 @@ async def save_draft(
     current_user: User = Depends(get_current_user),
 ):
     song = await crud.get_song(db, id)
-    if not song:
+    if not song or not crud.can_edit(song, current_user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="song not found"
         )
+    await _check_choice(
+        db, current_user.id, body.artwork.model_dump() if body.artwork else None
+    )
     await crud.upsert_edit_draft(db, current_user.id, id, body.model_dump())
 
 
@@ -394,4 +644,57 @@ async def get_edit_job_status(
         result_song_id=job.result_song_id,
         error=job.error,
         lossless=lossless,
+        artwork_failed=job.artwork_failed,
+    )
+
+
+MAX_STAGED_BYTES = artwork.MAX_IMAGE_BYTES
+
+
+class StagedArtworkResponse(BaseModel):
+    id: str
+
+
+@router.post("/staged-artwork", response_model=StagedArtworkResponse)
+async def stage_artwork(
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Keep an image for a later save; nothing changes until a save uses it."""
+    if file.size is not None and file.size > MAX_STAGED_BYTES:
+        raise HTTPException(
+            status_code=413, detail="Artwork file too large (max 10 MB)"
+        )
+    content = await file.read(MAX_STAGED_BYTES + 1)
+    if len(content) > MAX_STAGED_BYTES:
+        raise HTTPException(
+            status_code=413, detail="Artwork file too large (max 10 MB)"
+        )
+    try:
+        staged_id = await staging.stage(db, current_user.id, content)
+    except artwork.UnsupportedFormat as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except artwork.ArtworkError as exc:
+        raise _unprocessable(str(exc))
+    except staging.StagingFull as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    return StagedArtworkResponse(id=staged_id)
+
+
+@router.get("/staged-artwork/{staged_id}")
+async def preview_staged_artwork(
+    staged_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    """The staged image, to its owner only."""
+    if not staging.exists(current_user.id, staged_id):
+        raise HTTPException(status_code=404, detail="staged artwork not found")
+    return FileResponse(
+        staging.path_of(current_user.id, staged_id),
+        media_type="image/jpeg",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
     )

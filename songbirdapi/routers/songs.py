@@ -1,5 +1,6 @@
 import os
 from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
@@ -199,6 +200,18 @@ async def record_play(
 IMMUTABLE_ART = {"Cache-Control": "private, max-age=31536000, immutable"}
 
 
+def _is_itunes_art(url: str | None) -> bool:
+    """The art route redirects only to iTunes art, never to whatever URL a
+    song's tags hold."""
+    if not url:
+        return False
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and (
+        host == "mzstatic.com" or host.endswith(".mzstatic.com")
+    )
+
+
 async def _serve_artwork(id: str, size: str, headers: dict | None = None):
     from fastapi.responses import RedirectResponse
 
@@ -221,7 +234,7 @@ async def _serve_artwork(id: str, size: str, headers: dict | None = None):
 
     if path and os.path.exists(path):
         return FileResponse(path, media_type="image/jpeg", headers=headers)
-    if itunes_url:
+    if _is_itunes_art(itunes_url):
         target_size = "200x200bb" if size == "thumb" else "600x600bb"
         return RedirectResponse(
             url=itunes_url.replace("100x100bb", target_size), status_code=302
@@ -282,7 +295,8 @@ async def upload_artwork(
                 status_code=403, detail="Only an admin can replace shared art"
             )
 
-    MAX_ARTWORK_BYTES = 10 * 1024 * 1024  # 10 MB
+    from ..artwork import MAX_IMAGE_BYTES as MAX_ARTWORK_BYTES
+
     if file.size is not None and file.size > MAX_ARTWORK_BYTES:
         raise HTTPException(
             status_code=413, detail="Artwork file too large (max 10 MB)"
@@ -293,14 +307,16 @@ async def upload_artwork(
             status_code=413, detail="Artwork file too large (max 10 MB)"
         )
 
-    from ..artwork import store_artwork_from_bytes
+    from ..artwork import ArtworkError, UnsupportedFormat, store_artwork_from_bytes
 
     try:
         thumb_path, full_path = await store_artwork_from_bytes(
             id, content, _config.artwork_dir
         )
-    except ValueError as e:
+    except UnsupportedFormat as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except ArtworkError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
     async with session_scope() as db:
         await crud.update_song_artwork(db, id, thumb_path, full_path)

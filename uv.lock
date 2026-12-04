@@ -2140,13 +2140,14 @@ wheels = [
 
 [[package]]
 name = "songbirdapi"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
     { name = "asyncpg" },
     { name = "bcrypt" },
     { name = "fastapi" },
+    { name = "mutagen" },
     { name = "pillow" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
@@ -2156,6 +2157,7 @@ dependencies = [
     { name = "requests" },
     { name = "songbirdcore" },
     { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "urllib3" },
     { name = "uvicorn" },
 ]
 
@@ -2181,6 +2183,7 @@ requires-dist = [
     { name = "fastapi" },
     { name = "httpx", marker = "extra == 'dev'" },
     { name = "isort", marker = "extra == 'dev'" },
+    { name = "mutagen" },
     { name = "pillow" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
@@ -2194,6 +2197,7 @@ requires-dist = [
     { name = "requests" },
     { name = "songbirdcore", specifier = ">=0.1.14" },
     { name = "sqlalchemy", extras = ["asyncio"] },
+    { name = "urllib3", specifier = ">=2" },
     { name = "uvicorn" },
 ]
 provides-extras = ["dev"]

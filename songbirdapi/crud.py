@@ -1,3 +1,4 @@
+import functools
 import time
 import uuid as _uuid
 from bisect import bisect_left
@@ -5,7 +6,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import (
@@ -152,16 +153,45 @@ async def publish_song(
         await db.commit()
 
 
+def songs_i_can_see(user_id: str):
+    """The songs a user can find and borrow from: public originals, and every
+    song the user owns. Public edits are reached through their original."""
+    return or_(
+        and_(Song.owner_id.is_(None), Song.parent_song_id.is_(None)),
+        Song.owner_id == user_id,
+    )
+
+
+async def get_song_i_can_see(
+    db: AsyncSession, user_id: str, song_id: str
+) -> Optional[Song]:
+    result = await db.execute(
+        select(Song).where(Song.uuid == song_id, songs_i_can_see(user_id))
+    )
+    return result.scalar_one_or_none()
+
+
+def can_edit(song: Song, user_id: str) -> bool:
+    """A song the user may open in the editor: a public one or their own.
+    No admin bypass: an admin edits another user's private song no more than
+    anyone else."""
+    return song.owner_id is None or song.owner_id == user_id
+
+
 def _owner_filter(user_id: str | None):
     if user_id:
         return or_(Song.owner_id.is_(None), Song.owner_id == user_id)
     return Song.owner_id.is_(None)
 
 
+def _contains(column, text: str):
+    """Case-insensitive substring match; `%` and `_` in the text are literal."""
+    return column.ilike(f"%{albums.like_escape(text)}%", escape="\\")
+
+
 async def search_songs(
-    db: AsyncSession, query: str, user_id: str | None = None, limit: int = 50
+    db: AsyncSession, query: str, user_id: str, limit: int = 50, offset: int = 0
 ) -> list[Song]:
-    pattern = f"%{query}%"
     search_col = (
         func.coalesce(Song.properties["trackName"].as_string(), "")
         + " "
@@ -169,18 +199,57 @@ async def search_songs(
         + " "
         + func.coalesce(Song.properties["collectionName"].as_string(), "")
     )
+    # Word by word, in any order, punctuation dropped on both sides: "a lots
+    # gonna change" finds "A Lot's Gonna Change".
+    words = [
+        w for w in ("".join(c for c in t if c.isalnum()) for t in query.split()) if w
+    ]
+    if words:
+        plain = func.regexp_replace(search_col, r"[^[:alnum:][:space:]]", "", "g")
+        match = and_(*(_contains(plain, w) for w in words))
+    else:
+        match = _contains(search_col, query)
     result = await db.execute(
         select(Song)
-        .where(
-            _owner_filter(user_id),
-            Song.parent_song_id.is_(None),
-            search_col.ilike(pattern),
-        )
-        # A stable order, so a larger limit (show more) only appends.
+        .where(songs_i_can_see(user_id), match)
+        # A stable order, so a later page or a larger limit only appends.
         .order_by(Song.created_at, Song.uuid)
         .limit(limit)
+        .offset(offset)
     )
     return list(result.scalars().all())
+
+
+@functools.cache
+def _artwork_dir() -> str:
+    from .settings import SongbirdServerConfig
+
+    return SongbirdServerConfig().artwork_dir  # pyright: ignore
+
+
+async def replace_art_url(db: AsyncSession, song_id: str, held: str, new: str) -> None:
+    """Point `artworkUrl100` at newly stored art, unless a later save has
+    changed it."""
+    song = await get_song(db, song_id)
+    if song and (song.properties or {}).get("artworkUrl100") == held:
+        song.properties = {**song.properties, "artworkUrl100": new}
+        await db.commit()
+
+
+async def suggest_property(
+    db: AsyncSession, user_id: str, key: str, query: str, limit: int = 8
+) -> list[tuple[str, int]]:
+    """Distinct values of a song property containing `query`, most used first."""
+    value = Song.properties[key].as_string()
+    count = func.count()
+    result = await db.execute(
+        select(value, count)
+        .where(songs_i_can_see(user_id), value != "", _contains(value, query))
+        .group_by(value)
+        .order_by(count.desc(), func.lower(value), value)
+        .limit(limit)
+    )
+    return [(row[0], row[1]) for row in result.all()]
 
 
 async def list_songs(db: AsyncSession, user_id: str | None = None) -> list[Song]:
@@ -485,6 +554,8 @@ async def child_ref_count(
 async def delete_song(db: AsyncSession, song_id: str) -> None:
     import os
 
+    from .artwork import art_dir, remove_art_dir
+
     song = await get_song(db, song_id)
     if not song:
         return
@@ -498,6 +569,20 @@ async def delete_song(db: AsyncSession, song_id: str) -> None:
             os.remove(song.file_path)
         except OSError:
             pass
+    # Copies made before art was copied per song point at their source's art
+    # folder: keep a folder another song still uses.
+    artwork_dir = _artwork_dir()
+    folder = art_dir(song_id, artwork_dir) + os.sep
+    in_use = await db.execute(
+        select(func.count()).where(
+            or_(
+                Song.artwork_thumb.startswith(folder, autoescape=True),
+                Song.artwork_full.startswith(folder, autoescape=True),
+            )
+        )
+    )
+    if in_use.scalar_one() == 0:
+        remove_art_dir(song_id, artwork_dir)
 
 
 # --- plays / downloads ---
@@ -820,6 +905,7 @@ async def update_edit_job(
     status: EditJobStatus,
     result_song_id: str | None = None,
     error: str | None = None,
+    artwork_failed: bool | None = None,
 ) -> None:
     job = await get_edit_job(db, job_id)
     if not job:
@@ -830,6 +916,8 @@ async def update_edit_job(
         job.result_song_id = result_song_id
     if error is not None:
         job.error = error
+    if artwork_failed is not None:
+        job.artwork_failed = artwork_failed
     await db.commit()
 
 

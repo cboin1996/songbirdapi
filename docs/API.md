@@ -67,9 +67,9 @@ Cross-device hint of which songs the user wants kept offline. Storage of the act
 | `GET` | `/explore` | cookie | Aggregated play/download/library counts; `window=day|week|all` |
 | `GET` | `/{id}` | cookie | Single song with properties + artwork flag |
 | `POST` | `/{id}/play` | cookie | Record a play event (`song_plays`); UI fires after 30 s of continuous play |
-| `GET` | `/{id}/artwork/{size}` | cookie | Stream cached `thumb.jpg` or `full.jpg` |
+| `GET` | `/{id}/artwork/{size}` | cookie | Stream cached `thumb.jpg` or `full.jpg`; with none cached, redirect to the song's iTunes art, only when `artworkUrl100` is https on `*.mzstatic.com` (else 404) |
 | `GET` | `/{id}/artwork/{size}/{version}` | none | Same art at a versioned URL. `version` is the song's `artwork_updated_at` (0 for the original). The current art is served whatever the version, so a stale URL still shows a picture. Cached art answers `Cache-Control: private, max-age=31536000, immutable`; a redirect to the iTunes art is not immutable. Web clients build this URL from `artwork_updated_at` (`/library`, `/explore`, playlists, drafts, `/download`, share). |
-| `POST` | `/{id}/artwork` | cookie | Upload artwork bytes (validated magic bytes; resized via Pillow) |
+| `POST` | `/{id}/artwork` | cookie | Upload artwork bytes (10 MB; an unknown image type is 400; an image over 40 megapixels or that won't decode is 422). The editor no longer calls it. |
 
 ## properties — `/v1/properties` (`routers/properties.py`)
 
@@ -77,11 +77,12 @@ All endpoints require `cookie` (declared on the router).
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/itunes` | Proxy iTunes search via `songbirdcore.itunes` |
-| `GET` | `` | List songs (paginated) for the tagging UI |
+| `GET` | `/itunes` | Proxy iTunes search via `songbirdcore.itunes`; 504 after 10 s |
+| `GET` | `` | Search songs the caller can see (public originals and their own) by track, artist or album; `query`, `limit` (1–200, default 50), `offset`; stable order. Every word of `query` must appear, in any order, punctuation ignored ("a lots gonna change" finds "A Lot's Gonna Change"); a query of punctuation only matches as written, `%` and `_` literal. Each hit has `album_id` and `artwork_cached` |
+| `GET` | `/suggestions` | Values of `field` (`artistName` or `primaryGenreName`) containing `query`, over songs the caller can see; `[{"value", "count"}]`, most songs first, at most 8 |
 | `GET` | `/{song_id}/eligible` | Detailed eligibility — community publish bar, used by editor & library |
 | `GET` | `/{id}` | Get one song's properties |
-| `PUT` | `` | Update a song's `properties`; triggers background artwork fetch. **Retag rule:** the first tag sets `tagged_at`; after that, only the owner or an admin may retag. A non-admin may first-tag an owner-less song (the claim is atomic: of two racing first tags, one gets 200 and the other 403 "Only an admin can retag a shared song"). Publishing a song counts as a tag. |
+| `PUT` | `` | Update a song's `properties`; triggers background artwork fetch (a song that has art keeps its old `artworkUrl100` until the new art is stored). A changed `artworkUrl100` must be https and not a private address (else 422); the API's own art URL counts as unchanged. The art is fetched safely (see edit), stored, and embedded in the file; the taggers never fetch. **Retag rule:** the first tag sets `tagged_at`; after that, only the owner or an admin may retag. A non-admin may first-tag an owner-less song (the claim is atomic: of two racing first tags, one gets 200 and the other 403 "Only an admin can retag a shared song"). Publishing a song counts as a tag. |
 
 ## download — `/v1/download` (`routers/downloads.py`)
 
@@ -102,9 +103,17 @@ All endpoints require `cookie`.
 | `GET` | `/songs/{id}/draft` | cookie | Fetch one draft |
 | `PUT` | `/songs/{id}/draft` | cookie | Upsert a draft |
 | `DELETE` | `/songs/{id}/draft` | cookie | Delete a draft |
+| `POST` | `/staged-artwork` | cookie | Stage an image for a later save (multipart `file`, 10 MB → 413; unknown type 400; over 40 megapixels or undecodable 422; every staged file of the caller in a draft 409). Stored re-encoded as JPEG; returns `{"id"}` |
+| `GET` | `/staged-artwork/{id}` | cookie | The staged image, to its owner only (`image/jpeg`, `nosniff`, `Cache-Control: private, no-store`); else 404 |
 | `GET` | `/jobs/{job_id}` | cookie | Poll job status (`pending → processing → done | failed | duplicate`) |
 
-Edit params: `trim_start`, `trim_end`, `volume`, `fades[]`, `cuts[]` (with optional per-cut `fade_in`/`fade_out`), `speed` (atempo-chained for values outside `[0.5, 2.0]`), `normalize` (`dynaudnorm`). Non-overwrite edits create a new song with `parent_song_id` pointing back. Admin-only `overwrite=True` swaps the source file atomically via a `.tmp` rename.
+Edit params: `trim_start`, `trim_end`, `volume`, `fades[]`, `cuts[]` (with optional per-cut `fade_in`/`fade_out`), `speed` (atempo-chained for values outside `[0.5, 2.0]`), `normalize` (`dynaudnorm`), `properties_overrides`, `album` (`id`, or `name` + `artist` + optional iTunes `provider_id`), `artwork`. Non-overwrite edits create a new song with `parent_song_id` pointing back. Admin-only `overwrite=True` swaps the source file atomically via a `.tmp` rename.
+
+The edit and draft routes answer 404 for a song the caller can't see (public, or the caller's own; no admin bypass).
+
+**Artwork.** `artwork` is `{"source": "url", "value": <https image URL>}`, `{"source": "song", "value": <song id>}` (a song the caller can see: public originals and the caller's own; its cached art is copied) or `{"source": "staged", "value": <staged id>}` (a canonical UUID the caller staged; another user's is 404, and the caller's own that has since gone is accepted, the job reporting `artwork_failed`). Without it, a changed `artworkUrl100` in `properties_overrides` is the URL choice; the API's own art URL (relative, or one of its art routes under `/v1/songs/<id>/artwork`, `/v1/share/` or `/v1/edit/staged-artwork`) counts as unchanged. A URL that isn't https, or names localhost or a private address, is 422 at request time. The fetch resolves DNS and refuses loopback, private, link-local, ULA and CGNAT addresses, connects to a checked address, follows at most 3 redirects (each checked), with 3 s connect / 10 s read timeouts and a 10 MB cap; images over 40 megapixels are refused. The result song's art gets a new `artwork_updated_at` and `artworkUrl100` becomes the URL, at its `100x100bb` size (URL choice), or the chosen song's value (song choice). Every save writes the tags and the stored art into the file. If the art step fails the save still completes with the previous art, and the job reports `artwork_failed: true`. A staged choice sets `artworkUrl100` to `""`.
+
+**Staged artwork lifecycle.** Files live under `data/staging/<user id>/`, outside the artwork folder. A file one of the owner's drafts names is kept as long as that draft. Otherwise: a user keeps at most 5 (staging a sixth evicts the oldest no draft names), and a user's files older than 7 days are swept when they stage, and everyone's at startup and by a stage at most once an hour. After a save uses one, the source song's draft drops its `artwork` and the file is deleted unless another draft names it. `GET /songs/{id}/draft` drops an `artwork` that doesn't parse or names a staged file that is gone.
 
 ## import — `/v1/import` (`routers/imports.py`)
 
@@ -183,6 +192,10 @@ Song links last 7 days; links that expired over a day ago are deleted when the n
 For request bodies, response models, status codes, validation rules, and field types, **always check `/docs`**. Pydantic models in each router (`LoginBody`, `DownloadBody`, `EditJobResponse`, etc.) are exported into the OpenAPI document at runtime.
 
 ## Migrations in this release
+
+One Alembic revision: `b4e2a7c9d311` adds `edit_jobs.artwork_failed` (false by default).
+
+### Album merges
 
 Two Alembic revisions for album merges: `7b1e4c2a9d10` (`albums.match_key`, what spellings of one album share) and `9c3d5e7f1a22` (`album_merges`, so old ids resolve and old spellings follow). See `DEPLOYMENT.md`.
 

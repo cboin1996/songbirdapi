@@ -79,6 +79,7 @@ Run migrations from a one-shot container (the `--rm` form) before bringing the s
 
 ## Recent migrations
 
+- **`b4e2a7c9d311_edit_job_artwork_failed.py`**: `edit_jobs.artwork_failed` (false by default), set when a save completed with its previous art because the new art failed. Safe to boot an older image against it.
 - **`9c3d5e7f1a22_album_merges.py`**: `album_merges`, one row per album merged into another (its id, name, artist, provider, key, the survivor, who, when). Downgrade drops it: merged ids stop resolving.
 - **`7b1e4c2a9d10_album_match_key.py`**: `albums.match_key`, filled by a frozen copy of `albums.match_key` (a unit test keeps the two in step). An older API image writes `''`; `scripts/rekey_albums` mends it.
 - **`383f81162757_collection_share_links.py`**: share links may point at an album or a playlist (`ck_share_one_target`: exactly one target). Downgrade deletes every album and playlist link.

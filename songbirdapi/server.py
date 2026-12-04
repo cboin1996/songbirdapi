@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 
 from songbirdapi.dependencies import load_settings
 
-from . import albums, database, security
+from . import albums, database, security, staging
 from .models import ErrorLog
 from .routers import (
     admin,
@@ -62,6 +62,15 @@ async def _prune_sessions_at_startup():
         uvicorn_logger.exception("sessions: startup prune failed")
 
 
+async def _sweep_staged_artwork():
+    """Delete staged editor uploads no draft names, older than a week."""
+    try:
+        async with database._session_factory() as db:
+            await staging.sweep_all(db)
+    except Exception:
+        uvicorn_logger.exception("staging: startup sweep failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     database.init_engine(_settings.postgres_dsn)
@@ -70,6 +79,7 @@ async def lifespan(app: FastAPI):
         _settings.admin_username, _settings.admin_email, _settings.admin_password
     )
     await _prune_sessions_at_startup()
+    await _sweep_staged_artwork()
     yield
     await albums.file_writes_done()
     await database.dispose_engine()

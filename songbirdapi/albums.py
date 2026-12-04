@@ -572,11 +572,12 @@ def tags_for_album(album: Album) -> dict:
     }
 
 
-def tags_for_new_album(name: str, artist: str) -> dict:
+def tags_for_new_album(name: str, artist: str, provider_id: str | None = None) -> dict:
+    """A new album's tags; an album picked from iTunes keeps its collection id."""
     return {
         "collectionName": clean(name),
         "collectionArtistName": clean(artist),
-        "collectionId": "",
+        "collectionId": provider_id or "",
     }
 
 
@@ -599,7 +600,7 @@ async def visible_album(db: AsyncSession, user_id: str, album_id: str) -> Album 
     return result.scalar_one_or_none()
 
 
-def _like_escape(text: str) -> str:
+def like_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
@@ -617,7 +618,7 @@ async def search_visible(
     stmt = select(Album).where(_visible_to(user_id))
     q = clean(query)
     if q:
-        stmt = stmt.where(_SEARCH_TEXT.ilike(f"%{_like_escape(q)}%", escape="\\"))
+        stmt = stmt.where(_SEARCH_TEXT.ilike(f"%{like_escape(q)}%", escape="\\"))
     stmt = (
         stmt.order_by(func.lower(Album.name), func.lower(Album.artist), Album.id)
         .offset(offset)

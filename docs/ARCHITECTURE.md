@@ -56,7 +56,8 @@ Unhandled exceptions are caught by the `unhandled_exception_handler` registered 
 | `songbirdapi/models.py` | SQLAlchemy declarative models (single `Base`) |
 | `songbirdapi/crud.py` | Reusable query/mutation helpers per entity |
 | `songbirdapi/editor.py` | ffmpeg pipeline — trims, fades, cuts, speed (atempo), `dynaudnorm`, `volume` filter |
-| `songbirdapi/artwork.py` | iTunes artwork download + Pillow resize to thumb (200px) and full (600px) JPEGs |
+| `songbirdapi/artwork.py` | Safe art fetch (checked public addresses, size and time limits, own threads), Pillow resize to thumb (200px) and full (600px) JPEGs, art files and embedding |
+| `songbirdapi/staging.py` | Editor uploads waiting for a save: per-user cap, expiry, release |
 | `songbirdapi/dbclient.py` | Legacy DB helper used by older paths (kept for compat) |
 | `songbirdapi/routers/` | One file per feature; see [`API.md`](API.md) |
 | `migrations/` | Alembic env + versioned scripts |
@@ -173,10 +174,11 @@ Before a song can become "community" content (visible to other users), `crud._is
 
 ## File storage
 
-Two on-disk directories are configured by `SongbirdServerConfig`:
+Three on-disk directories are configured by `SongbirdServerConfig`:
 
 - `downloads_dir` — one MP3/M4A per song. The download path is recorded in `Song.file_path`. Streaming honors `Range` requests so the browser can seek without buffering the whole file.
-- `artwork_dir` — `<artwork_dir>/<song_uuid>/{thumb.jpg,full.jpg}`. Created by `artwork.fetch_and_store_artwork` (iTunes URL) or `store_artwork_from_bytes` (uploaded image). Pillow resizes the source to 200×200 and 600×600 (LANCZOS, JPEG). When Pillow is unavailable, the original bytes are written to both files.
+- `artwork_dir` — `<artwork_dir>/<song_uuid>/{thumb.jpg,full.jpg}`. Written by `artwork.write_art` from a fetched URL, a staged upload, another song's art or an uploaded image. Pillow resizes the source to 200×200 and 600×600 (LANCZOS, JPEG).
+- `staging_dir` — `<staging_dir>/<user id>/<id>.jpg`, an editor upload no save has used yet. A file a draft names is kept; others are capped at 5 per user and expire after 7 days.
 
 Edits never overwrite the source unless the caller is admin and explicitly asks for `overwrite=True`. The non-overwrite path writes a new song row with `parent_song_id` pointing at the source so the lineage is preserved (`root_song_id` walks all the way back to the original community song).
 

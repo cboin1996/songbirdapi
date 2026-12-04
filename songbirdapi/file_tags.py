@@ -9,6 +9,7 @@ import os
 
 import eyed3
 from mutagen.mp4 import MP4
+from songbirdcore import itunes
 
 logger = logging.getLogger(__name__)
 
@@ -40,3 +41,10 @@ def write_album_tags(file_path: str, name: str, artist: str) -> bool:
     except Exception:
         logger.exception("could not write album tags to %s", file_path)
         return False
+
+
+def tagger_for(file_path: str):
+    """songbirdcore's tag writer for the file's type, which leaves art alone."""
+    if os.path.splitext(file_path)[1].lower() == ".mp3":
+        return itunes.mp3ID3TaggerNoArtwork
+    return itunes.m4aID3TaggerNoArtwork

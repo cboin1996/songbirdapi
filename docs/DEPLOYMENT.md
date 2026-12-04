@@ -80,7 +80,8 @@ NPM config note: **Forward Scheme must be `http`** (not `https`). Also requires 
 ├── postgres/         # postgres data volume
 └── data/
     ├── downloads/    # MP3 / M4A files
-    └── artwork/      # <song_uuid>/{thumb,full}.jpg
+    ├── artwork/      # <song_uuid>/{thumb,full}.jpg
+    └── staging/      # <user_id>/<id>.jpg, editor uploads awaiting a save
 ```
 
 Note: API container writes files as root (UID 0). Cleaning from the host requires `sudo` or a temp container with the same volume mount.
@@ -189,6 +190,14 @@ The release adds `songs.artwork_updated_at` and `songs.tagged_at`. Both are addi
 3. Dry run: `docker-compose run --rm --entrypoint python songbirdapi -m songbirdapi.scripts.merge_albums /data/pairs.txt --dry-run`. It counts as if the earlier pairs had run, flags same titles on both albums and names matched only as written, and lists the start of each share link that moves.
 4. After approval, the same without `--dry-run`. Each pair is merged and its files retagged before the next; a failed pair is reported and the run carries on. A rerun skips pairs already merged.
 5. If a run stopped (or an admin merge's background retag was lost to a restart), `--retag` on the same file rewrites the files of the pairs already merged.
+
+## Editor artwork and properties (v0.3.0): deploy, rollback
+
+- **Release the API first**, then the web (v0.8.0). The new web against the old API drops every artwork pick without an error.
+- **Migration** `b4e2a7c9d311` adds `edit_jobs.artwork_failed`. An older image runs on the migrated database, so rolling back needs no downgrade.
+- **Roll back both together:** the web (to v0.7.x) with or before the API.
+- After an API rollback nothing sweeps `data/staging/`; the folder can be deleted.
+- The staging folder is created on the first upload, inside the existing `data` volume.
 
 ## Sessions: deploy, rollback, risks
 

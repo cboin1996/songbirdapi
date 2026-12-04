@@ -199,9 +199,19 @@ async def search_songs(
         + " "
         + func.coalesce(Song.properties["collectionName"].as_string(), "")
     )
+    # Word by word, in any order, punctuation dropped on both sides: "a lots
+    # gonna change" finds "A Lot's Gonna Change".
+    words = [
+        w for w in ("".join(c for c in t if c.isalnum()) for t in query.split()) if w
+    ]
+    if words:
+        plain = func.regexp_replace(search_col, r"[^[:alnum:][:space:]]", "", "g")
+        match = and_(*(_contains(plain, w) for w in words))
+    else:
+        match = _contains(search_col, query)
     result = await db.execute(
         select(Song)
-        .where(songs_i_can_see(user_id), _contains(search_col, query))
+        .where(songs_i_can_see(user_id), match)
         # A stable order, so a later page or a larger limit only appends.
         .order_by(Song.created_at, Song.uuid)
         .limit(limit)

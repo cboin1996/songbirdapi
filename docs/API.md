@@ -78,7 +78,7 @@ All endpoints require `cookie` (declared on the router).
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/itunes` | Proxy iTunes search via `songbirdcore.itunes`; 504 after 10 s |
-| `GET` | `` | Search songs the caller can see (public originals and their own) by track, artist or album; `query`, `limit` (1–200, default 50), `offset`; stable order. `%` and `_` are literal. Each hit has `album_id` and `artwork_cached` |
+| `GET` | `` | Search songs the caller can see (public originals and their own) by track, artist or album; `query`, `limit` (1–200, default 50), `offset`; stable order. Every word of `query` must appear, in any order, punctuation ignored ("a lots gonna change" finds "A Lot's Gonna Change"); a query of punctuation only matches as written, `%` and `_` literal. Each hit has `album_id` and `artwork_cached` |
 | `GET` | `/suggestions` | Values of `field` (`artistName` or `primaryGenreName`) containing `query`, over songs the caller can see; `[{"value", "count"}]`, most songs first, at most 8 |
 | `GET` | `/{song_id}/eligible` | Detailed eligibility — community publish bar, used by editor & library |
 | `GET` | `/{id}` | Get one song's properties |

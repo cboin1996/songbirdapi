@@ -183,10 +183,14 @@ def _owner_filter(user_id: str | None):
     return Song.owner_id.is_(None)
 
 
+def _contains(column, text: str):
+    """Case-insensitive substring match; `%` and `_` in the text are literal."""
+    return column.ilike(f"%{albums._like_escape(text)}%", escape="\\")
+
+
 async def search_songs(
-    db: AsyncSession, query: str, user_id: str | None = None, limit: int = 50
+    db: AsyncSession, query: str, user_id: str, limit: int = 50, offset: int = 0
 ) -> list[Song]:
-    pattern = f"%{query}%"
     search_col = (
         func.coalesce(Song.properties["trackName"].as_string(), "")
         + " "
@@ -196,16 +200,29 @@ async def search_songs(
     )
     result = await db.execute(
         select(Song)
-        .where(
-            _owner_filter(user_id),
-            Song.parent_song_id.is_(None),
-            search_col.ilike(pattern),
-        )
-        # A stable order, so a larger limit (show more) only appends.
+        .where(songs_i_can_see(user_id), _contains(search_col, query))
+        # A stable order, so a later page or a larger limit only appends.
         .order_by(Song.created_at, Song.uuid)
         .limit(limit)
+        .offset(offset)
     )
     return list(result.scalars().all())
+
+
+async def suggest_property(
+    db: AsyncSession, user_id: str, key: str, query: str, limit: int = 8
+) -> list[tuple[str, int]]:
+    """Distinct values of a song property containing `query`, most used first."""
+    value = Song.properties[key].as_string()
+    count = func.count()
+    result = await db.execute(
+        select(value, count)
+        .where(songs_i_can_see(user_id), value != "", _contains(value, query))
+        .group_by(value)
+        .order_by(count.desc(), func.lower(value), value)
+        .limit(limit)
+    )
+    return [(row[0], row[1]) for row in result.all()]
 
 
 async def list_songs(db: AsyncSession, user_id: str | None = None) -> list[Song]:

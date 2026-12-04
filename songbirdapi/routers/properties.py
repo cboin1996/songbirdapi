@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import os
-from typing import Annotated, List, Optional, Union
+from typing import Annotated, List, Literal, Optional, Union
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from fastapi.logger import logger
@@ -41,6 +41,7 @@ class SongResponse(BaseModel):
     source: Optional[str] = None
     artwork_cached: bool = False
     artwork_updated_at: int | None = None
+    album_id: Optional[str] = None
 
     model_config = {"from_attributes": True}
 
@@ -57,6 +58,7 @@ class SongResponse(BaseModel):
                 "source": getattr(data, "source", None),
                 "artwork_cached": data.artwork_thumb is not None,
                 "artwork_updated_at": data.artwork_updated_at,
+                "album_id": data.album_id,
             }
         return data
 
@@ -102,7 +104,8 @@ async def get_properties_itunes(
 class FilterParams(BaseModel):
     query: str
     limit: int = Field(50, ge=1, le=200)
-    """show more raises it; the first `n` results never change as it grows"""
+    offset: int = Field(0, ge=0)
+    """results are in a stable order, so pages don't overlap"""
 
 
 @router.get("", response_model=List[SongResponse])
@@ -112,8 +115,33 @@ async def get_properties(
     current_user: User = Depends(get_current_user),
 ):
     return await crud.search_songs(
-        db, filter_query.query, user_id=None, limit=filter_query.limit
+        db,
+        filter_query.query,
+        user_id=current_user.id,
+        limit=filter_query.limit,
+        offset=filter_query.offset,
     )
+
+
+class SuggestionParams(BaseModel):
+    field: Literal["artistName", "primaryGenreName"]
+    query: str = Field("", max_length=200)
+
+
+class Suggestion(BaseModel):
+    value: str
+    count: int
+
+
+@router.get("/suggestions", response_model=List[Suggestion])
+async def get_suggestions(
+    params: Annotated[SuggestionParams, Query()],
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Values already on songbird for a field, over songs the caller can see."""
+    rows = await crud.suggest_property(db, current_user.id, params.field, params.query)
+    return [Suggestion(value=value, count=count) for value, count in rows]
 
 
 class EligibilityResponse(BaseModel):

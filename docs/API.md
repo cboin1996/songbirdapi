@@ -78,7 +78,8 @@ All endpoints require `cookie` (declared on the router).
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/itunes` | Proxy iTunes search via `songbirdcore.itunes` |
-| `GET` | `` | List songs (paginated) for the tagging UI |
+| `GET` | `` | Search songs the caller can see (public originals and their own) by track, artist or album; `query`, `limit` (1–200, default 50), `offset`; stable order. `%` and `_` are literal. Each hit has `album_id` and `artwork_cached` |
+| `GET` | `/suggestions` | Values of `field` (`artistName` or `primaryGenreName`) containing `query`, over songs the caller can see; `[{"value", "count"}]`, most songs first, at most 8 |
 | `GET` | `/{song_id}/eligible` | Detailed eligibility — community publish bar, used by editor & library |
 | `GET` | `/{id}` | Get one song's properties |
 | `PUT` | `` | Update a song's `properties`; triggers background artwork fetch. A changed `artworkUrl100` must be https and not a private address (else 422); the API's own art URL counts as unchanged. The art is fetched safely (see edit), stored, and embedded in the file; the taggers never fetch. **Retag rule:** the first tag sets `tagged_at`; after that, only the owner or an admin may retag. A non-admin may first-tag an owner-less song (the claim is atomic: of two racing first tags, one gets 200 and the other 403 "Only an admin can retag a shared song"). Publishing a song counts as a tag. |

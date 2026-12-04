@@ -90,6 +90,7 @@ def download_path(song_id: str) -> str:
 # Properties
 PROPERTIES = f"{V1}/properties"
 PROPERTIES_ITUNES = f"{V1}/properties/itunes"
+PROPERTIES_SUGGESTIONS = f"{V1}/properties/suggestions"
 
 
 def properties_path(song_id: str) -> str:

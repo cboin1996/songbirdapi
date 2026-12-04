@@ -15,6 +15,8 @@ class SongbirdServerConfig(BaseSettings):
     root_path: str = sys.path[0]
     downloads_dir: str = os.path.join(root_path, "data", "downloads")
     artwork_dir: str = os.path.join(root_path, "data", "artwork")
+    # Editor uploads no save has used yet (see staging.py).
+    staging_dir: str = os.path.join(root_path, "data", "staging")
     dirs: List[str] = [downloads_dir, artwork_dir]
     api_key: str
     jwt_secret: str

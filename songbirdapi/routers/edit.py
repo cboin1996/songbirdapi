@@ -4,7 +4,16 @@ import os
 import uuid as _uuid
 from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    UploadFile,
+    status,
+)
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, model_validator
 from songbirdcore import itunes
 from songbirdcore.models.itunes_api import ItunesApiSongModel
@@ -12,7 +21,7 @@ from songbirdcore.models.itunes_api import ItunesApiSongModel
 from .. import database
 from ..dependencies import get_current_user, get_db, load_settings
 from ..models import EditJobStatus, Role, Song, User
-from .. import albums, artwork, crud
+from .. import albums, artwork, crud, staging
 from ..editor import apply_edits, _is_lossless_eligible
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,11 +61,17 @@ class AlbumChoice(BaseModel):
 
 
 class ArtworkChoice(BaseModel):
-    """The art a save gives the song: an https image URL, or the art of a
-    song the user can see."""
+    """The art a save gives the song: an https image URL, the art of a song
+    the user can see, or an image the user staged."""
 
-    source: Literal["url", "song"]
+    source: Literal["url", "song", "staged"]
     value: str = Field(min_length=1, max_length=2048)
+
+    @model_validator(mode="after")
+    def _staged_is_a_uuid(self):
+        if self.source == "staged" and not staging.is_staged_id(self.value):
+            raise ValueError("a staged artwork id is a UUID")
+        return self
 
 
 class EditParams(BaseModel):
@@ -130,6 +145,16 @@ async def _resolve_art(choice: dict, user_id: str) -> _Art:
     if choice["source"] == "url":
         full, thumb = await artwork.fetch_and_render(choice["value"])
         return _Art(full, thumb, choice["value"])
+    if choice["source"] == "staged":
+        try:
+            path = staging.path_of(user_id, choice["value"])
+        except ValueError:
+            raise artwork.ArtworkError("not a staged id")
+        data = await asyncio.to_thread(artwork.read_art, path)
+        if data is None:
+            raise artwork.ArtworkError("staged artwork is gone")
+        full, thumb = await asyncio.to_thread(artwork.render, data)
+        return _Art(full, thumb, "")
     async with database.session_scope() as db:
         song = await crud.get_song_i_can_see(db, user_id, choice["value"])
         if song is None:
@@ -269,6 +294,8 @@ async def _run_edit_job(
                     )
                 ):
                     await crud.publish_song(db, source_song_id, as_original=as_original)
+                if art:
+                    await _release_staged(db, user_id, source_song_id, params)
                 await crud.update_edit_job(
                     db,
                     job_id,
@@ -360,6 +387,8 @@ async def _run_edit_job(
                             await db.commit()
 
                 await crud.add_to_library(db, user_id, new_uuid)
+                if art:
+                    await _release_staged(db, user_id, source_song_id, params)
                 await crud.update_edit_job(
                     db,
                     job_id,
@@ -378,6 +407,21 @@ async def _run_edit_job(
 
 
 _STAGED = ".tmp"
+
+
+async def _release_staged(
+    db: AsyncSession, user_id: str, source_song_id: str, params: dict
+) -> None:
+    """After a save used a staged image: the source's draft no longer offers
+    it, and the file goes unless another draft names it."""
+    staged_id = staging.staged_id_of(params)
+    if not staged_id:
+        return
+    draft = await crud.get_edit_draft(db, user_id, source_song_id)
+    if draft is not None and staging.staged_id_of(draft.params) == staged_id:
+        draft.params = {k: v for k, v in draft.params.items() if k != "artwork"}
+        await db.commit()
+    await staging.release(db, user_id, staged_id)
 
 
 def _unprocessable(detail: str) -> HTTPException:
@@ -406,7 +450,10 @@ async def _check_artwork(
                 raise _unprocessable(str(exc))
             if not params.get("artwork"):
                 params["artwork"] = {"source": "url", "value": new_url}
-    choice = params.get("artwork")
+    await _check_choice(db, user_id, params.get("artwork"))
+
+
+async def _check_choice(db: AsyncSession, user_id: str, choice: dict | None) -> None:
     if not choice:
         return
     if choice["source"] == "url":
@@ -414,6 +461,11 @@ async def _check_artwork(
             artwork.check_url(choice["value"])
         except artwork.UnsafeUrl as exc:
             raise _unprocessable(str(exc))
+    elif choice["source"] == "staged":
+        if not staging.exists(user_id, choice["value"]):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="staged artwork not found"
+            )
     else:
         other = await crud.get_song_i_can_see(db, user_id, choice["value"])
         if other is None:
@@ -517,8 +569,29 @@ async def get_draft(
     if not draft:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="no draft")
     return DraftResponse(
-        params=EditParams(**draft.params), updated_at=draft.updated_at.isoformat()
+        params=_draft_params(draft.params, current_user.id),
+        updated_at=draft.updated_at.isoformat(),
     )
+
+
+def _draft_params(params: dict, user_id: str) -> EditParams:
+    """A stored draft, reading its artwork tolerantly: one that no longer
+    parses, or a staged image whose file is gone, is dropped."""
+    params = dict(params)
+    choice = params.pop("artwork", None)
+    parsed = EditParams(**params)
+    if choice is None:
+        return parsed
+    try:
+        parsed.artwork = ArtworkChoice.model_validate(choice)
+    except ValueError:
+        logger.warning("draft of %s: dropping unreadable artwork %r", user_id, choice)
+        return parsed
+    if parsed.artwork.source == "staged" and not staging.exists(
+        user_id, parsed.artwork.value
+    ):
+        parsed.artwork = None
+    return parsed
 
 
 @router.put("/songs/{id}/draft", status_code=status.HTTP_204_NO_CONTENT)
@@ -533,6 +606,9 @@ async def save_draft(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="song not found"
         )
+    await _check_choice(
+        db, current_user.id, body.artwork.model_dump() if body.artwork else None
+    )
     await crud.upsert_edit_draft(db, current_user.id, id, body.model_dump())
 
 
@@ -579,4 +655,56 @@ async def get_edit_job_status(
         error=job.error,
         lossless=lossless,
         artwork_failed=job.artwork_failed,
+    )
+
+
+MAX_STAGED_BYTES = 10 * 1024 * 1024
+
+
+class StagedArtworkResponse(BaseModel):
+    id: str
+
+
+@router.post("/staged-artwork", response_model=StagedArtworkResponse)
+async def stage_artwork(
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Keep an image for a later save; nothing changes until a save uses it."""
+    if file.size is not None and file.size > MAX_STAGED_BYTES:
+        raise HTTPException(
+            status_code=413, detail="Artwork file too large (max 10 MB)"
+        )
+    content = await file.read(MAX_STAGED_BYTES + 1)
+    if len(content) > MAX_STAGED_BYTES:
+        raise HTTPException(
+            status_code=413, detail="Artwork file too large (max 10 MB)"
+        )
+    try:
+        staged_id = await staging.stage(db, current_user.id, content)
+    except artwork.UnsupportedFormat as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except artwork.ArtworkError as exc:
+        raise _unprocessable(str(exc))
+    except staging.StagingFull as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    return StagedArtworkResponse(id=staged_id)
+
+
+@router.get("/staged-artwork/{staged_id}")
+async def preview_staged_artwork(
+    staged_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    """The staged image, to its owner only."""
+    if not staging.exists(current_user.id, staged_id):
+        raise HTTPException(status_code=404, detail="staged artwork not found")
+    return FileResponse(
+        staging.path_of(current_user.id, staged_id),
+        media_type="image/jpeg",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
     )

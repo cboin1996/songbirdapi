@@ -145,6 +145,11 @@ def edit_draft_path(song_id: str) -> str:
 
 
 EDIT_DRAFTS = f"{V1}/edit/drafts"
+EDIT_STAGED_ARTWORK = f"{V1}/edit/staged-artwork"
+
+
+def staged_artwork_path(staged_id: str) -> str:
+    return f"{EDIT_STAGED_ARTWORK}/{staged_id}"
 
 
 def edit_job_path(job_id: str) -> str:

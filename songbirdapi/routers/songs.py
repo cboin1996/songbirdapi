@@ -295,7 +295,8 @@ async def upload_artwork(
                 status_code=403, detail="Only an admin can replace shared art"
             )
 
-    MAX_ARTWORK_BYTES = 10 * 1024 * 1024  # 10 MB
+    from ..artwork import MAX_IMAGE_BYTES as MAX_ARTWORK_BYTES
+
     if file.size is not None and file.size > MAX_ARTWORK_BYTES:
         raise HTTPException(
             status_code=413, detail="Artwork file too large (max 10 MB)"

@@ -9,6 +9,7 @@ import uuid
 
 import pytest
 import pytest_asyncio
+import urllib3
 from httpx import AsyncClient
 from mutagen.id3 import ID3
 from mutagen.mp4 import MP4, MP4Cover
@@ -189,15 +190,18 @@ class FakeWeb:
     def resolve(self, host: str, port: int) -> list[str]:
         return [self.hosts.get(host, "93.184.216.34")]
 
-    def get_once(self, url: str, ip: str, host: str, port: int):
+    def get_once(self, url: str, ip: str, host: str, port: int, deadline: float):
+        self.chunks_read = 0
         self.requested.append(url)
         status, headers, body = self.pages.get(url, (404, {}, b""))
         chunk = 64 * 1024
-        return (
-            status,
-            headers,
-            (body[i : i + chunk] for i in range(0, len(body), chunk)),
-        )
+
+        def chunks():
+            for i in range(0, len(body), chunk):
+                self.chunks_read += 1
+                yield body[i : i + chunk]
+
+        return status, headers, chunks()
 
 
 @pytest.fixture
@@ -463,12 +467,78 @@ async def test_an_image_over_10_mb_is_not_read_to_the_end(
     test_client, regular_user, web
 ):
     url = "https://art.example.com/huge.jpg"
-    web.pages[url] = (200, {}, b"\xff\xd8\xff" + b"\0" * (11 * 1024 * 1024))
+    # A real image padded past the limit: only the limit can refuse it.
+    web.pages[url] = (200, {}, _jpeg("red") + b"\0" * (12 * 1024 * 1024))
     source = await _song(None, ".mp3", "green")
     cookies = await login(test_client, regular_user)
 
     _, job = await _save(
         test_client, cookies, source.uuid, {"artwork": {"source": "url", "value": url}}
+    )
+
+    assert job["status"] == "done"
+    assert job["artwork_failed"] is True
+    # Stopped at the limit rather than read to the end.
+    assert web.chunks_read <= 10 * 1024 // 64 + 1
+
+
+async def test_url_choice_on_an_admin_overwrite_trim_only_and_new_art(
+    test_client, admin_user, web
+):
+    url = "https://is1-ssl.mzstatic.com/new/600x600bb.jpg"
+    web.pages[url] = (200, {}, _jpeg("red"))
+    source = await _song(None, ".mp3", "green")
+    cookies = await login(test_client, admin_user)
+
+    _, trimmed = await _save(
+        test_client, cookies, source.uuid, {"trim_end": 1.0}, overwrite=True
+    )
+    assert trimmed["status"] == "done"
+    kept = _embedded((await _get(source.uuid)).file_path)
+    assert kept is not None and _color_of(kept[1]) == "green"
+
+    _, job = await _save(
+        test_client,
+        cookies,
+        source.uuid,
+        {"artwork": {"source": "url", "value": url}},
+        overwrite=True,
+    )
+
+    assert job["status"] == "done"
+    assert job["artwork_failed"] is False
+    result = await _get(source.uuid)
+    assert _color_of(open(result.artwork_full, "rb").read()) == "red"
+    assert _color_of(_embedded(result.file_path)[1]) == "red"
+    # The tag names the art at the size `artworkUrl100` means.
+    assert result.properties["artworkUrl100"] == url.replace("600x600", "100x100")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib3.exceptions.NewConnectionError(None, "refused"),
+        urllib3.exceptions.SSLError("bad certificate"),
+        urllib3.exceptions.ProtocolError("cut off"),
+        UnicodeError("label too long"),
+        RuntimeError("anything else"),
+    ],
+)
+async def test_a_save_survives_any_failure_to_fetch_the_art(
+    test_client, regular_user, web, monkeypatch, error
+):
+    def broken(*args):
+        raise error
+
+    monkeypatch.setattr(artwork, "_get_once", broken)
+    source = await _song(None, ".mp3", "green")
+    cookies = await login(test_client, regular_user)
+
+    _, job = await _save(
+        test_client,
+        cookies,
+        source.uuid,
+        {"artwork": {"source": "url", "value": "https://art.example.com/a.jpg"}},
     )
 
     assert job["status"] == "done"
@@ -734,3 +804,28 @@ async def test_put_properties_caches_and_embeds_the_art_safely(
     assert mime == "image/jpeg"
     assert _color_of(data) == "red"
     assert web.requested == [url]
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+async def test_put_properties_names_new_art_only_once_it_is_stored(
+    test_client, admin_user, web, reachable
+):
+    old = "https://art.example.com/old/100x100bb.jpg"
+    new = "https://art.example.com/new/100x100bb.jpg"
+    web.pages[old] = (200, {}, _jpeg("green"))
+    web.pages[new] = (200, {}, _jpeg("red")) if reachable else (404, {}, b"")
+    song = await _song(admin_user.id, ".mp3", None)
+    cookies = await login(test_client, admin_user)
+
+    for url in (old, new):
+        resp = await test_client.put(
+            PROPERTIES,
+            json={"song_id": song.uuid, "properties": {**PROPS, "artworkUrl100": url}},
+            cookies=cookies,
+        )
+        assert resp.status_code == 200
+
+    after = await _get(song.uuid)
+    assert after.properties["artworkUrl100"] == (new if reachable else old)
+    stored = _color_of(open(after.artwork_full, "rb").read())
+    assert stored == ("red" if reachable else "green")

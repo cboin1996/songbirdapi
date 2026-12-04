@@ -7,14 +7,18 @@ or fed an image built to exhaust its memory.
 """
 
 import asyncio
+import http.client
 import io
 import ipaddress
 import logging
 import os
+import re
 import shutil
 import socket
+import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterator
 from urllib.parse import urljoin, urlsplit
 
@@ -22,7 +26,7 @@ import urllib3
 from mutagen.id3 import APIC, ID3, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4Cover
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_PIXELS = 40_000_000
@@ -34,6 +38,13 @@ ART_DEADLINE = 30.0
 FULL_SIZE = 600
 THUMB_SIZE = 200
 _REDIRECTS = {301, 302, 303, 307, 308}
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_V4_COMPATIBLE = ipaddress.ip_network("::/96")
+
+# Art has its own threads: a slow host must not tie up the ones logins hash
+# passwords on. Decoding is capped separately, as each can take a few hundred MB.
+_fetch_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="art-fetch")
+_render_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="art-render")
 
 _MAGIC = (b"\xff\xd8\xff", b"\x89PNG", b"GIF8", b"RIFF")
 
@@ -53,18 +64,35 @@ class UnsafeUrl(ArtworkError):
 # --- URLs -----------------------------------------------------------------
 
 
+_API_ART_PATH = re.compile(
+    r"^/v1/(songs/[^/]+/artwork|share/.+/artwork|edit/staged-artwork)(/|$)"
+)
+
+
 def is_api_art_url(url: str | None) -> bool:
-    """The API's own art URL (on its origin or a /v1/ path), as old drafts
-    saved it. Such a value means "the art the song already has"."""
+    """The API's own art URL (relative, or one of its art routes on any
+    origin), as old drafts saved it. Such a value means "the art the song
+    already has"."""
     if not url:
         return False
-    parts = urlsplit(url)
-    return not parts.scheme or parts.path.startswith("/v1/")
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return not parts.scheme or bool(_API_ART_PATH.match(parts.path))
 
 
 def _refused(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        # IPv6 forms that carry an IPv4 address are judged by it.
+        if ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour:
+            ip = ip.sixtofour
+        elif ip in _NAT64:
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        elif ip in _V4_COMPATIBLE:
+            return True
     # is_global is False for loopback, private, link-local, ULA, CGNAT
     # (100.64/10), documentation and reserved ranges.
     return not ip.is_global or ip.is_multicast
@@ -93,6 +121,11 @@ def _split(url: str) -> tuple[str, int]:
     return host, port
 
 
+def canonical_url(url: str) -> str:
+    """An iTunes art URL at the size `artworkUrl100` names."""
+    return re.sub(r"/\d+x\d+bb(?=\.)", "/100x100bb", url)
+
+
 def check_url(url: str) -> None:
     """Refuse at request time what can be refused without DNS: anything but
     https, credentials in the URL, localhost and private address literals.
@@ -112,39 +145,63 @@ def _resolve(host: str, port: int) -> list[str]:
 
 
 def _get_once(
-    url: str, ip: str, host: str, port: int
+    url: str, ip: str, host: str, port: int, deadline: float
 ) -> tuple[int, dict, Iterator[bytes]]:
     """One GET to `ip`, with TLS checked against `host`. Connecting to the
     address that was checked, rather than resolving again, means DNS can't
-    answer differently the second time."""
+    answer differently the second time. At `deadline` the socket is shut
+    down, so a host that trickles bytes can't hold the thread."""
     parts = urlsplit(url)
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
-    pool = urllib3.HTTPSConnectionPool(
+    conn = urllib3.connection.HTTPSConnection(
         ip,
         port=port,
         server_hostname=host,
         assert_hostname=host,
-        timeout=urllib3.Timeout(connect=CONNECT_TIMEOUT, read=READ_TIMEOUT),
-        retries=False,
-        maxsize=1,
+        timeout=CONNECT_TIMEOUT,
     )
-    resp = pool.urlopen(
-        "GET",
-        path,
-        headers={"Host": host if port == 443 else f"{host}:{port}"},
-        redirect=False,
-        preload_content=False,
-    )
+    watchdog = None
+
+    def finish() -> None:
+        if watchdog:
+            watchdog.cancel()
+        conn.close()
+
+    try:
+        conn.connect()
+        sock = conn.sock
+        sock.settimeout(READ_TIMEOUT)
+
+        def cut() -> None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), cut)
+        watchdog.daemon = True
+        watchdog.start()
+        conn.request(
+            "GET",
+            path,
+            headers={"Host": host if port == 443 else f"{host}:{port}"},
+            preload_content=False,
+            decode_content=True,
+        )
+        resp = conn.getresponse()
+    except BaseException:
+        finish()
+        raise
     headers = {k.lower(): v for k, v in resp.headers.items()}
 
     def chunks() -> Iterator[bytes]:
         try:
             yield from resp.stream(64 * 1024)
         finally:
-            resp.release_conn()
-            pool.close()
+            resp.close()
+            finish()
 
     return resp.status, headers, chunks()
 
@@ -155,18 +212,27 @@ def _close(body: Iterator[bytes]) -> None:
         close()
 
 
-def fetch_image(url: str) -> bytes:
-    """The bytes at an https URL on a public address: at most MAX_REDIRECTS
-    redirects, each checked like the first, and at most MAX_IMAGE_BYTES read.
-    Blocking: call it off the event loop."""
+def _open(url: str, deadline: float) -> tuple[int, dict, Iterator[bytes]]:
+    """GET a URL at the first of its host's addresses that answers, after
+    checking every one of them."""
+    host, port = _split(url)
+    addresses = _resolve(host, port)
+    if not addresses or any(
+        _refused(ipaddress.ip_address(a.split("%")[0])) for a in addresses
+    ):
+        raise UnsafeUrl("artwork URL points at a private address")
+    for address in addresses[:-1]:
+        try:
+            return _get_once(url, address, host, port, deadline)
+        except (urllib3.exceptions.HTTPError, OSError):
+            if time.monotonic() >= deadline:
+                break
+    return _get_once(url, addresses[-1], host, port, deadline)
+
+
+def _fetch(url: str, deadline: float) -> bytes:
     for _ in range(MAX_REDIRECTS + 1):
-        host, port = _split(url)
-        addresses = _resolve(host, port)
-        if not addresses or any(
-            _refused(ipaddress.ip_address(a.split("%")[0])) for a in addresses
-        ):
-            raise UnsafeUrl("artwork URL points at a private address")
-        status, headers, body = _get_once(url, addresses[0], host, port)
+        status, headers, body = _open(url, deadline)
         if status in _REDIRECTS:
             _close(body)
             location = headers.get("location")
@@ -183,8 +249,35 @@ def fetch_image(url: str) -> bytes:
             if len(data) > MAX_IMAGE_BYTES:
                 _close(body)
                 raise ArtworkError("artwork is larger than 10 MB")
+            if time.monotonic() >= deadline:
+                _close(body)
+                raise ArtworkError("artwork took too long")
+        # A body cut off by the deadline can end like a complete one.
+        if time.monotonic() >= deadline:
+            raise ArtworkError("artwork took too long")
         return bytes(data)
     raise ArtworkError("too many redirects")
+
+
+def fetch_image(url: str) -> bytes:
+    """The bytes at an https URL on a public address: at most MAX_REDIRECTS
+    redirects, each checked like the first, at most MAX_IMAGE_BYTES read and
+    at most ART_DEADLINE spent. Every failure is an ArtworkError. Blocking:
+    call it off the event loop."""
+    deadline = time.monotonic() + ART_DEADLINE
+    try:
+        return _fetch(url, deadline)
+    except ArtworkError:
+        raise
+    except (
+        urllib3.exceptions.HTTPError,
+        http.client.HTTPException,
+        OSError,
+        ValueError,
+    ) as exc:
+        if time.monotonic() >= deadline:
+            raise ArtworkError("artwork took too long") from None
+        raise ArtworkError(f"could not fetch artwork: {type(exc).__name__}") from None
 
 
 # --- decoding -------------------------------------------------------------
@@ -221,14 +314,21 @@ def render(data: bytes) -> tuple[bytes, bytes]:
     return out[0], out[1]
 
 
+async def render_async(data: bytes) -> tuple[bytes, bytes]:
+    """`render` on the decode threads."""
+    return await asyncio.get_running_loop().run_in_executor(_render_pool, render, data)
+
+
 async def fetch_and_render(url: str) -> tuple[bytes, bytes]:
     """(full, thumb) for an art URL, within the art step's deadline."""
 
-    def work() -> tuple[bytes, bytes]:
-        return render(fetch_image(url))
+    async def work() -> tuple[bytes, bytes]:
+        loop = asyncio.get_running_loop()
+        data = await loop.run_in_executor(_fetch_pool, fetch_image, url)
+        return await render_async(data)
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(work), ART_DEADLINE)
+        return await asyncio.wait_for(work(), ART_DEADLINE)
     except asyncio.TimeoutError:
         raise ArtworkError("artwork took too long")
 
@@ -307,7 +407,7 @@ async def store_artwork_from_bytes(
     song_uuid: str, data: bytes, artwork_dir: str
 ) -> tuple[str | None, str | None]:
     """Decode an image and store it as the song's art. Raises ArtworkError."""
-    full, thumb = await asyncio.to_thread(render, data)
+    full, thumb = await render_async(data)
     return await asyncio.to_thread(write_art, song_uuid, full, thumb, artwork_dir)
 
 

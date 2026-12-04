@@ -86,6 +86,7 @@ Config is loaded from `<ENV>.env` at the repo root (selected by the `ENV` env va
 | `postgres_password` | yes | — | DB password |
 | `downloads_dir` | no | `<root>/data/downloads` | Where audio files land |
 | `artwork_dir` | no | `<root>/data/artwork` | Where cached artwork lives |
+| `staging_dir` | no | `<root>/data/staging` | Editor uploads no save has used yet |
 
 > Any new `SongbirdServerConfig` fields must be added to the production `docker.env` before deploying. The session and cookie settings above all have defaults, so production only needs them to change one.
 
@@ -99,7 +100,7 @@ Config is loaded from `<ENV>.env` at the repo root (selected by the `ENV` env va
 ## Development notes
 
 - **Branches:** never commit to `main`; always work on a feature branch.
-- **Testing:** unit tests in `tests/unit/`, integration tests in `tests/integration/`. Integration tests must not run in CI.
+- **Testing:** unit tests in `tests/unit/`, integration tests in `tests/integration/`. CI runs both on every pull request; integration tests use a Postgres service and ffmpeg.
 - **Linting:** `make lint` (black). CI runs `black --check` on every PR.
 - **Docker CI:** PRs build multi-arch without pushing. Merges to `main` and tags push to `cboin/songbirdapi`.
 - **Dev seeding:** `ENV=dev uv run python scripts/seed_dev.py` populates fake play/download/library data so explore queries return something.

@@ -265,3 +265,24 @@ async def test_itunes_limit_goes_up_to_200(
         PROPERTIES_ITUNES, params={"query": "x", "limit": 201}, cookies=cookies
     )
     assert over.status_code == 422
+
+
+async def test_itunes_that_does_not_answer_is_a_504(
+    test_client: AsyncClient, regular_user, monkeypatch
+):
+    import threading
+
+    from songbirdapi.routers import properties
+
+    release = threading.Event()
+    monkeypatch.setattr(properties.itunes, "query_api", lambda **_: release.wait(5))
+    monkeypatch.setattr(properties, "ITUNES_TIMEOUT_S", 0.2)
+    cookies = await login(test_client, regular_user)
+    try:
+        resp = await test_client.get(
+            PROPERTIES_ITUNES, params={"query": "x"}, cookies=cookies
+        )
+    finally:
+        release.set()
+
+    assert resp.status_code == 504

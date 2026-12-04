@@ -296,3 +296,39 @@ async def test_get_draft_tolerates_a_bad_artwork_and_old_drafts(
     assert bad_resp.json()["params"]["volume"] == 1.5
     assert old_resp.status_code == 200
     assert old_resp.json()["params"]["artwork"] is None
+
+
+async def test_a_save_goes_on_without_a_staged_file_that_is_gone(
+    test_client, regular_user
+):
+    source = await _song(None, ".mp3", "green")
+    cookies = await login(test_client, regular_user)
+    staged_id = await _staged(test_client, cookies, "red")
+    os.remove(staging.path_of(regular_user.id, staged_id))
+
+    await _draft(test_client, cookies, source.uuid, staged_id)
+    _, job = await _save(
+        test_client,
+        cookies,
+        source.uuid,
+        {"artwork": {"source": "staged", "value": staged_id}},
+    )
+
+    assert job["status"] == "done"
+    assert job["artwork_failed"] is True
+    result = await _get(job["result_song_id"])
+    assert _color_of(_embedded(result.file_path)[1]) == "green"
+
+
+async def test_staging_sweeps_other_users_once_an_hour(
+    test_client, regular_user, admin_user, monkeypatch
+):
+    theirs = await _staged(test_client, await login(test_client, admin_user), "red")
+    path = staging.path_of(admin_user.id, theirs)
+    eight_days = time.time() - 8 * 24 * 3600
+    os.utime(path, (eight_days, eight_days))
+    monkeypatch.setattr(staging, "_swept_all", float("-inf"))
+
+    await _staged(test_client, await login(test_client, regular_user), "blue")
+
+    assert not staging.exists(admin_user.id, theirs)

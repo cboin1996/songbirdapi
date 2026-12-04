@@ -1,3 +1,4 @@
+import functools
 import time
 import uuid as _uuid
 from bisect import bisect_left
@@ -185,7 +186,7 @@ def _owner_filter(user_id: str | None):
 
 def _contains(column, text: str):
     """Case-insensitive substring match; `%` and `_` in the text are literal."""
-    return column.ilike(f"%{albums._like_escape(text)}%", escape="\\")
+    return column.ilike(f"%{albums.like_escape(text)}%", escape="\\")
 
 
 async def search_songs(
@@ -207,6 +208,22 @@ async def search_songs(
         .offset(offset)
     )
     return list(result.scalars().all())
+
+
+@functools.cache
+def _artwork_dir() -> str:
+    from .settings import SongbirdServerConfig
+
+    return SongbirdServerConfig().artwork_dir  # pyright: ignore
+
+
+async def replace_art_url(db: AsyncSession, song_id: str, held: str, new: str) -> None:
+    """Point `artworkUrl100` at newly stored art, unless a later save has
+    changed it."""
+    song = await get_song(db, song_id)
+    if song and (song.properties or {}).get("artworkUrl100") == held:
+        song.properties = {**song.properties, "artworkUrl100": new}
+        await db.commit()
 
 
 async def suggest_property(
@@ -528,7 +545,6 @@ async def delete_song(db: AsyncSession, song_id: str) -> None:
     import os
 
     from .artwork import art_dir, remove_art_dir
-    from .settings import SongbirdServerConfig
 
     song = await get_song(db, song_id)
     if not song:
@@ -545,7 +561,7 @@ async def delete_song(db: AsyncSession, song_id: str) -> None:
             pass
     # Copies made before art was copied per song point at their source's art
     # folder: keep a folder another song still uses.
-    artwork_dir = SongbirdServerConfig().artwork_dir  # pyright: ignore
+    artwork_dir = _artwork_dir()
     folder = art_dir(song_id, artwork_dir) + os.sep
     in_use = await db.execute(
         select(func.count()).where(

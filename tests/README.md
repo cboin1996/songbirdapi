@@ -98,6 +98,9 @@ docker exec songbirdapi-postgres psql -U songbirdapi -d postgres \
 | integration/test_album_backfill.py | the albums migration, and its parity with live assignment | runs Alembic on a scratch database |
 | integration/test_collection_share.py | album/playlist links, zip (names, limits, slot release), save to library | |
 | unit/test_filenames.py        | download file names and headers                                | pure functions                                   |
+| unit/test_artwork_fetch.py    | safe art fetch: checked address, TLS host, refused ranges, deadline | a socket pair stands in for the host        |
+| integration/test_edit_artwork.py | artwork choices on saves and PUT properties, tags in the file | the web is faked at DNS and the single GET; needs ffmpeg |
+| integration/test_staged_artwork.py | staged uploads: ownership, limits, sweep, drafts        |                                                  |
 | integration/test_admin.py     | /v1/admin/{stats,errors,users,edit-jobs} RBAC + CRUD     |                                                  |
 | integration/test_auth.py      | login/logout/refresh, /me, register, change-password     |                                                  |
 | integration/test_sessions.py  | refresh rotation, hold/replay/branch/reuse, revocation, cap, prune, Secure cookies | app clock shifted forward; forced-interleave lock test |

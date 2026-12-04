@@ -17,7 +17,7 @@ class SongbirdServerConfig(BaseSettings):
     artwork_dir: str = os.path.join(root_path, "data", "artwork")
     # Editor uploads no save has used yet (see staging.py).
     staging_dir: str = os.path.join(root_path, "data", "staging")
-    dirs: List[str] = [downloads_dir, artwork_dir]
+    dirs: List[str] = [downloads_dir, artwork_dir, staging_dir]
     api_key: str
     jwt_secret: str
     cors_origins: str = "http://localhost:3000"

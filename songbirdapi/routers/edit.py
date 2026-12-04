@@ -15,18 +15,17 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, model_validator
-from songbirdcore import itunes
 from songbirdcore.models.itunes_api import ItunesApiSongModel
 
 from .. import database
 from ..dependencies import get_current_user, get_db, load_settings
 from ..models import EditJobStatus, Role, Song, User
-from .. import albums, artwork, crud, staging
+from .. import albums, artwork, crud, file_tags, staging
 from ..editor import apply_edits, _is_lossless_eligible
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _config = load_settings()
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 
 router = APIRouter(prefix="/edit", tags=["edit"])
 
@@ -118,13 +117,7 @@ def _retag_file(
             logger.warning("not retagging %s: stored tags don't validate", file_path)
             model = None
         if model is not None:
-            ext = os.path.splitext(file_path)[1].lower()
-            tagger = (
-                itunes.mp3ID3TaggerNoArtwork
-                if ext == ".mp3"
-                else itunes.m4aID3TaggerNoArtwork
-            )
-            if not tagger(file_path, model):
+            if not file_tags.tagger_for(file_path)(file_path, model):
                 if strict:
                     raise RuntimeError("failed to tag file with merged properties")
                 logger.warning("could not retag %s", file_path)
@@ -144,7 +137,7 @@ async def _resolve_art(choice: dict, user_id: str) -> _Art:
     with it. Raises ArtworkError."""
     if choice["source"] == "url":
         full, thumb = await artwork.fetch_and_render(choice["value"])
-        return _Art(full, thumb, choice["value"])
+        return _Art(full, thumb, artwork.canonical_url(choice["value"]))
     if choice["source"] == "staged":
         try:
             path = staging.path_of(user_id, choice["value"])
@@ -153,7 +146,7 @@ async def _resolve_art(choice: dict, user_id: str) -> _Art:
         data = await asyncio.to_thread(artwork.read_art, path)
         if data is None:
             raise artwork.ArtworkError("staged artwork is gone")
-        full, thumb = await asyncio.to_thread(artwork.render, data)
+        full, thumb = await artwork.render_async(data)
         return _Art(full, thumb, "")
     async with database.session_scope() as db:
         song = await crud.get_song_i_can_see(db, user_id, choice["value"])
@@ -164,7 +157,7 @@ async def _resolve_art(choice: dict, user_id: str) -> _Art:
     data = await asyncio.to_thread(artwork.read_art, path)
     if data is None:
         raise artwork.ArtworkError("artwork song has no art")
-    full, thumb = await asyncio.to_thread(artwork.render, data)
+    full, thumb = await artwork.render_async(data)
     return _Art(full, thumb, url)
 
 
@@ -242,28 +235,39 @@ async def _run_edit_job(
         except artwork.ArtworkError as exc:
             logger.warning("edit job %s: artwork failed: %s", job_id, exc)
             artwork_failed = True
+        except Exception:
+            # Whatever went wrong, the rest of the save still goes through.
+            logger.exception("edit job %s: artwork failed", job_id)
+            artwork_failed = True
+
+    async def tag(path: str) -> dict | None:
+        """The result's tags, written into `path` with its picture."""
+        base_props = merged_props if merged_props is not None else source_properties
+        final_props = _with_art_url(
+            base_props, art, artwork_failed, prop_overrides, source_art_url
+        )
+        picture = (
+            art.full
+            if art
+            else await asyncio.to_thread(
+                artwork.read_art, source_artwork_full or source_artwork_thumb
+            )
+        )
+        await asyncio.to_thread(
+            _retag_file, path, final_props, picture, merged_props is not None
+        )
+        return final_props
 
     if overwrite:
         dest_path = source_file_path
         base, ext = os.path.splitext(dest_path)
-        tmp_path = f"{base}_tmp{ext}"
+        tmp_path = f"{base}_tmp_{job_id}{ext}"
+        # Each job's own, so two saves of one song can't take each other's art.
+        art_tmp = f".{job_id}.tmp"
         art_paths: tuple[str, str] | None = None
         try:
             await apply_edits(source_file_path, tmp_path, params)
-            base_props = merged_props if merged_props is not None else source_properties
-            final_props = _with_art_url(
-                base_props, art, artwork_failed, prop_overrides, source_art_url
-            )
-            picture = (
-                art.full
-                if art
-                else await asyncio.to_thread(
-                    artwork.read_art, source_artwork_full or source_artwork_thumb
-                )
-            )
-            await asyncio.to_thread(
-                _retag_file, tmp_path, final_props, picture, merged_props is not None
-            )
+            final_props = await tag(tmp_path)
             if art:
                 art_paths = await asyncio.to_thread(
                     artwork.write_art,
@@ -271,7 +275,7 @@ async def _run_edit_job(
                     art.full,
                     art.thumb,
                     _config.artwork_dir,
-                    _STAGED,
+                    art_tmp,
                 )
             os.replace(tmp_path, dest_path)
             async with database.session_scope() as db:
@@ -281,7 +285,7 @@ async def _run_edit_job(
                     )
                 if art_paths:
                     # Files first, then the version that art URLs carry.
-                    artwork.swap_in(art_paths, _STAGED)
+                    artwork.swap_in(art_paths, art_tmp)
                     await crud.update_song_artwork(db, source_song_id, *art_paths)
                     art_paths = None
                 if (
@@ -307,7 +311,7 @@ async def _run_edit_job(
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
             if art_paths:
-                artwork.discard(art_paths, _STAGED)
+                artwork.discard(art_paths, art_tmp)
             async with database.session_scope() as db:
                 await crud.update_edit_job(
                     db, job_id, EditJobStatus.failed, error=str(exc)
@@ -318,20 +322,7 @@ async def _run_edit_job(
         dest_path = os.path.join(_config.downloads_dir, f"{new_uuid}{ext}")
         try:
             await apply_edits(root_file_path, dest_path, params)
-            base_props = merged_props if merged_props is not None else source_properties
-            final_props = _with_art_url(
-                base_props, art, artwork_failed, prop_overrides, source_art_url
-            )
-            picture = (
-                art.full
-                if art
-                else await asyncio.to_thread(
-                    artwork.read_art, source_artwork_full or source_artwork_thumb
-                )
-            )
-            await asyncio.to_thread(
-                _retag_file, dest_path, final_props, picture, merged_props is not None
-            )
+            final_props = await tag(dest_path)
             if art:
                 copy_thumb, copy_full = await asyncio.to_thread(
                     artwork.write_art,
@@ -406,9 +397,6 @@ async def _run_edit_job(
                 )
 
 
-_STAGED = ".tmp"
-
-
 async def _release_staged(
     db: AsyncSession, user_id: str, source_song_id: str, params: dict
 ) -> None:
@@ -462,7 +450,9 @@ async def _check_choice(db: AsyncSession, user_id: str, choice: dict | None) -> 
         except artwork.UnsafeUrl as exc:
             raise _unprocessable(str(exc))
     elif choice["source"] == "staged":
-        if not staging.exists(user_id, choice["value"]):
+        # The caller's own file that has since gone passes: the art step then
+        # reports artwork_failed rather than losing the whole save.
+        if staging.is_anothers(user_id, choice["value"]):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="staged artwork not found"
             )
@@ -658,7 +648,7 @@ async def get_edit_job_status(
     )
 
 
-MAX_STAGED_BYTES = 10 * 1024 * 1024
+MAX_STAGED_BYTES = artwork.MAX_IMAGE_BYTES
 
 
 class StagedArtworkResponse(BaseModel):

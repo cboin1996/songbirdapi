@@ -20,7 +20,7 @@ from . import artwork
 from .models import SongEditDraft
 from .settings import SongbirdServerConfig
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 
 MAX_PER_USER = 5
 MAX_AGE_SECONDS = 7 * 24 * 3600
@@ -30,8 +30,13 @@ class StagingFull(Exception):
     """Every staged file of the user is in a draft: nothing to evict."""
 
 
+_config = SongbirdServerConfig()  # pyright: ignore
+SWEEP_ALL_EVERY_SECONDS = 3600
+_swept_all = float("-inf")
+
+
 def staging_dir() -> str:
-    return SongbirdServerConfig().staging_dir  # pyright: ignore
+    return _config.staging_dir
 
 
 def is_staged_id(value: str) -> bool:
@@ -53,6 +58,17 @@ def exists(user_id: str, staged_id: str) -> bool:
         return os.path.isfile(path_of(user_id, staged_id))
     except ValueError:
         return False
+
+
+def is_anothers(user_id: str, staged_id: str) -> bool:
+    """Whether another user holds a staged file of this id."""
+    if not is_staged_id(staged_id):
+        return False
+    try:
+        users = os.listdir(staging_dir())
+    except FileNotFoundError:
+        return False
+    return any(u != user_id and exists(u, staged_id) for u in users)
 
 
 def staged_id_of(params: dict | None) -> str | None:
@@ -117,7 +133,9 @@ async def stage(db: AsyncSession, user_id: str, data: bytes) -> str:
     """Decode-check and store an upload; returns its staged id. Raises
     ArtworkError for a bad image and StagingFull when every one of the
     user's staged files is in a draft."""
-    full, _thumb = await asyncio.to_thread(artwork.render, data)
+    full, _thumb = await artwork.render_async(data)
+    if time.monotonic() - _swept_all >= SWEEP_ALL_EVERY_SECONDS:
+        await sweep_all(db)
     keep = await referenced(db, user_id)
     folder = os.path.join(staging_dir(), user_id)
     staged_id = str(_uuid.uuid4())
@@ -142,8 +160,10 @@ async def stage(db: AsyncSession, user_id: str, data: bytes) -> str:
 
 
 async def sweep_all(db: AsyncSession) -> None:
-    """Startup: delete every user's unreferenced staged files older than
-    MAX_AGE_SECONDS."""
+    """Delete every user's unreferenced staged files older than
+    MAX_AGE_SECONDS. Run at startup, and by `stage` at most once an hour."""
+    global _swept_all
+    _swept_all = time.monotonic()
     keep = await referenced(db)
     root = staging_dir()
 

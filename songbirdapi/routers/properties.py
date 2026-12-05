@@ -15,7 +15,8 @@ from songbirdcore.models.modes import Modes
 
 from songbirdapi import crud, file_tags
 from ..artwork import UnsafeUrl, check_url, is_api_art_url
-from ..crud import _is_publish_eligible, _get_missing_fields
+from ..crud import _is_publish_eligible
+from .edit import draft_missing_fields
 from ..database import session_scope
 from ..dependencies import get_current_user, get_db, load_settings
 from ..models import Role, User
@@ -171,14 +172,14 @@ async def get_song_eligibility(
     current_user: Annotated[User, Depends(get_current_user)],
     db: AsyncSession = Depends(get_db),
 ) -> EligibilityResponse:
+    """The editor's badge: what the song would lack for publishing once the
+    caller's draft of it is saved. Publishing itself goes by the saved song."""
     song = await crud.get_song(db, song_id)
-    if not song:
+    if not song or not crud.can_edit(song, current_user.id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Song not found"
         )
-    missing = _get_missing_fields(
-        song.properties, artwork_cached=song.artwork_thumb is not None
-    )
+    missing = await draft_missing_fields(db, current_user.id, song)
     return EligibilityResponse(eligible=len(missing) == 0, missing_fields=missing)
 
 

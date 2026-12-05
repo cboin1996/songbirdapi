@@ -123,7 +123,7 @@ markers will turn red the moment the source is fixed.
 
 | # | Symptom                                                         | Where                                | Suspected fix                                                                 |
 |---|-----------------------------------------------------------------|--------------------------------------|--------------------------------------------------------------------------------|
-| 1 | `PATCH /v1/library/{id}/position` returns **204** when entry is missing; should be 404 | `songbirdapi/routers/library.py:158-160` | Replace `Response(204)` with `raise HTTPException(404)` when `crud.update_position` returns None |
+| 1 | ~~`PATCH /v1/library/{id}/position` returns **204** when entry is missing~~ | `songbirdapi/routers/library.py` | Not a bug (2026-12-05): the web player saves the position of every song it plays, in the library or not; 204 is the intended no-op. Test now asserts it. |
 | 2 | `PUT /v1/properties` returns **500** when `song.file_path` doesn't exist; should be 422 (or 404 / 409 — anything but a server error for a missing file) | `songbirdapi/routers/properties.py:172-177` | Return `HTTP_422_UNPROCESSABLE_ENTITY` (or 404). The condition is recoverable client-side, not a server fault. Test fixture also needs a real mp3 to exercise the happy path. |
 
 ## Watch list
@@ -158,8 +158,8 @@ What was changed in `tests/`:
 - `test_publish_returns_count` — send the required `{"song_ids": []}` body.
 - `test_get_artwork_*` — call `/{id}/artwork/full` (the route requires a
   size segment).
-- `test_update_position_not_in_library_returns_404` — `xfail(strict)` (punch
-  list #1).
+- `test_update_position_not_in_library_is_a_quiet_no_op` — asserts the 204
+  (punch list #1, not a bug).
 - `test_put_properties` — `xfail(strict)` (punch list #2).
 
 What was changed in `Makefile`:

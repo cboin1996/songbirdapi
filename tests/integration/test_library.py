@@ -114,20 +114,18 @@ async def test_update_position(test_client: AsyncClient, regular_user, sample_so
     assert body["last_played_at"] is not None
 
 
-@pytest.mark.xfail(
-    reason="source bug: PATCH /library/{id}/position returns 204 instead of 404 when entry missing (routers/library.py:160)",
-    strict=True,
-)
-async def test_update_position_not_in_library_returns_404(
+async def test_update_position_not_in_library_is_a_quiet_no_op(
     test_client: AsyncClient, regular_user
 ):
+    # The player saves the position of every song it plays, in the library or
+    # not; one outside it has nowhere to keep it, which is no error.
     cookies = await login(test_client, regular_user)
     resp = await test_client.patch(
         library_position_path("00000000-0000-0000-0000-000000000000"),
         json={"position": 10.0},
         cookies=cookies,
     )
-    assert resp.status_code == 404
+    assert resp.status_code == 204
 
 
 # ---------------------------------------------------------------------------

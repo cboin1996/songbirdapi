@@ -466,7 +466,11 @@ async def draft_missing_fields(db: AsyncSession, user_id: str, song: Song) -> li
     draft = await crud.get_edit_draft(db, user_id, song.uuid)
     if draft is not None:
         params = _draft_params(draft.params, user_id)
-        props.update(params.properties_overrides or {})
+        overrides = dict(params.properties_overrides or {})
+        # As a save does (_check_artwork): the API's own art URL is no new art.
+        if artwork.is_api_art_url(overrides.get("artworkUrl100")):
+            overrides.pop("artworkUrl100")
+        props.update(overrides)
         if params.album is not None:
             pick = await _album_pick(db, user_id, params.album)
             if pick is not None:

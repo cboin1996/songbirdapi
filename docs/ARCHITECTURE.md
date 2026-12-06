@@ -170,7 +170,7 @@ All tables live in the `public` schema and are managed by Alembic. The schema is
 
 ### Eligibility (publish bar)
 
-Before a song can become "community" content (visible to other users), `crud._is_publish_eligible` checks the `properties` JSONB blob has all of `trackName`, `artistName`, `collectionName`, `primaryGenreName`, `releaseDate`, and `trackNumber`, plus either `artworkUrl100` or a cached `artwork_thumb`. `routers/library.publish_songs` strips `owner_id` and sets `source='community'` on each successfully validated song. The lighter `EligibleSong` projection used in `GET /library/eligible` checks a smaller subset (track/artist/album/artwork/genre) for UI purposes.
+Before a song can become "community" content (visible to other users), `crud._is_publish_eligible` checks the `properties` JSONB blob has all of `trackName`, `artistName`, `collectionName`, `primaryGenreName`, `releaseDate`, and `trackNumber`, plus either `artworkUrl100` or a cached `artwork_thumb`. `routers/library.publish_songs` strips `owner_id` and sets `source='community'` on each successfully validated song. The lighter `EligibleSong` projection used in `GET /library/eligible` checks a smaller subset (track/artist/album/artwork/genre) for UI purposes. The editor's `GET /properties/{id}/eligible` (`routers/edit.draft_missing_fields`) applies the same publish bar to the song as the caller's draft would save it.
 
 ## File storage
 

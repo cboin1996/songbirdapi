@@ -441,6 +441,45 @@ async def _check_artwork(
     await _check_choice(db, user_id, params.get("artwork"))
 
 
+async def _album_pick(
+    db: AsyncSession, user_id: str, choice: AlbumChoice
+) -> tuple[dict, str | None] | None:
+    """The three album tags a pick writes, as a set, and the picked album's
+    id; None when the picked album is not one the user can see."""
+    if not choice.id:
+        tags = albums.tags_for_new_album(
+            choice.name or "", choice.artist, choice.provider_id
+        )
+        return tags, None
+    album = await albums.visible_album(db, user_id, choice.id)
+    if album is None:
+        return None
+    return albums.tags_for_album(album), album.id
+
+
+async def draft_missing_fields(db: AsyncSession, user_id: str, song: Song) -> list[str]:
+    """What the song would still lack for publishing once the user's draft
+    of it is saved: the draft's fields, album pick and artwork count. Without
+    a draft, what the saved song lacks."""
+    props = dict(song.properties or {})
+    has_art = song.artwork_thumb is not None
+    draft = await crud.get_edit_draft(db, user_id, song.uuid)
+    if draft is not None:
+        params = _draft_params(draft.params, user_id)
+        overrides = dict(params.properties_overrides or {})
+        # As a save does (_check_artwork): the API's own art URL is no new art.
+        if artwork.is_api_art_url(overrides.get("artworkUrl100")):
+            overrides.pop("artworkUrl100")
+        props.update(overrides)
+        if params.album is not None:
+            pick = await _album_pick(db, user_id, params.album)
+            if pick is not None:
+                props.update(pick[0])
+        if params.artwork is not None:
+            has_art = True
+    return crud._get_missing_fields(props, artwork_cached=has_art)
+
+
 async def _check_choice(db: AsyncSession, user_id: str, choice: dict | None) -> None:
     if not choice:
         return
@@ -497,19 +536,14 @@ async def create_edit_job(
     await _check_artwork(db, current_user.id, song, params)
     choice = body.params.album
     if choice is not None:
-        # The three album tags are written as a set, from the picked album.
-        if choice.id:
-            album = await albums.visible_album(db, current_user.id, choice.id)
-            if album is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND, detail="album not found"
-                )
-            album_tags = albums.tags_for_album(album)
-            params["album_id"] = album.id
-        else:
-            album_tags = albums.tags_for_new_album(
-                choice.name or "", choice.artist, choice.provider_id
+        pick = await _album_pick(db, current_user.id, choice)
+        if pick is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="album not found"
             )
+        album_tags, album_id = pick
+        if album_id:
+            params["album_id"] = album_id
         params["properties_overrides"] = {
             **(params.get("properties_overrides") or {}),
             **album_tags,

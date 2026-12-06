@@ -829,3 +829,99 @@ async def test_put_properties_names_new_art_only_once_it_is_stored(
     assert after.properties["artworkUrl100"] == (new if reachable else old)
     stored = _color_of(open(after.artwork_full, "rb").read())
     assert stored == ("red" if reachable else "green")
+
+
+# --- the editor's eligibility badge counts the caller's draft ---
+
+_SPARSE = {
+    **PROPS,
+    "primaryGenreName": "",
+    "collectionName": "",
+    "artworkUrl100": "",
+}
+
+
+async def _eligibility(test_client, cookies, song_id: str):
+    return await test_client.get(f"{PROPERTIES}/{song_id}/eligible", cookies=cookies)
+
+
+async def test_eligibility_counts_the_draft_fields_album_and_artwork(
+    test_client, admin_user
+):
+    song = await _song(admin_user.id, color=None, properties=_SPARSE)
+    art_from = await _song(admin_user.id, color="red")
+    cookies = await login(test_client, admin_user)
+
+    resp = await _eligibility(test_client, cookies, song.uuid)
+    assert resp.json() == {
+        "eligible": False,
+        "missing_fields": ["collectionName", "primaryGenreName", "artwork"],
+    }
+
+    resp = await test_client.put(
+        edit_draft_path(song.uuid),
+        json={
+            **PARAMS,
+            "properties_overrides": {"primaryGenreName": "Rock"},
+            "album": {"name": "New Album", "artist": "Artist"},
+            "artwork": {"source": "song", "value": art_from.uuid},
+        },
+        cookies=cookies,
+    )
+    assert resp.status_code == 204
+
+    resp = await _eligibility(test_client, cookies, song.uuid)
+    assert resp.json() == {"eligible": True, "missing_fields": []}
+    # The saved song is unchanged: publishing still goes by it.
+    assert (await _get(song.uuid)).properties["primaryGenreName"] == ""
+
+
+async def test_eligibility_ignores_another_users_draft(
+    test_client, admin_user, other_user
+):
+    song = await _song(None, color=None, properties=_SPARSE)
+    cookies = await login(test_client, other_user)
+    resp = await test_client.put(
+        edit_draft_path(song.uuid),
+        json={**PARAMS, "properties_overrides": {"primaryGenreName": "Rock"}},
+        cookies=cookies,
+    )
+    assert resp.status_code == 204
+
+    admin_cookies = await login(test_client, admin_user)
+    resp = await _eligibility(test_client, admin_cookies, song.uuid)
+    assert "primaryGenreName" in resp.json()["missing_fields"]
+
+    resp = await _eligibility(test_client, cookies, song.uuid)
+    assert "primaryGenreName" not in resp.json()["missing_fields"]
+
+
+async def test_eligibility_of_another_users_private_song_is_not_found(
+    test_client, admin_user, other_user
+):
+    song = await _song(other_user.id, color=None, properties=_SPARSE)
+    cookies = await login(test_client, admin_user)
+    resp = await _eligibility(test_client, cookies, song.uuid)
+    assert resp.status_code == 404
+
+
+async def test_eligibility_ignores_an_api_art_url_override_as_a_save_does(
+    test_client, admin_user
+):
+    song = await _song(admin_user.id, color=None, properties=_SPARSE)
+    cookies = await login(test_client, admin_user)
+    other = await _song(admin_user.id, color="red")
+    resp = await test_client.put(
+        edit_draft_path(song.uuid),
+        json={
+            **PARAMS,
+            "properties_overrides": {
+                "artworkUrl100": song_artwork_path(other.uuid, "thumb")
+            },
+        },
+        cookies=cookies,
+    )
+    assert resp.status_code == 204
+
+    resp = await _eligibility(test_client, cookies, song.uuid)
+    assert "artwork" in resp.json()["missing_fields"]

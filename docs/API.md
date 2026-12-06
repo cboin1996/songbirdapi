@@ -183,10 +183,11 @@ Song links last 7 days; links that expired over a day ago are deleted when the n
 
 ## lidarr — `/v1/lidarr` (`routers/lidarr.py`)
 
-Album requests through a Lidarr server. Every route answers `404` unless `LIDARR_URL` is set. Any signed-in user can search and request; imported albums are shared originals, like any import that passes the publish bar. Lidarr being slow, down or rate limited answers `503 "music search is busy, try again in a minute"`; Lidarr refusing a call answers `502`.
+Album requests through a Lidarr server. Every route but `/enabled` answers `404` unless `LIDARR_URL` is set. Any signed-in user can search and request; imported albums are shared originals, like any import that passes the publish bar. Lidarr being slow, down or rate limited answers `503 "music search is busy, try again in a minute"`; Lidarr refusing a call answers `502`.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
+| `GET` | `/enabled` | cookie | `{enabled}`: whether album requests are on. Always `200`, so a client can ask without a 404 |
 | `GET` | `/search?q=` | cookie | Albums from Lidarr's metadata (2–200 chars, 25 max): title, artist, year, track count, cover, `album_type`, `request` (id + status if already requested) and `in_songbird` (album id + songs the caller can see). `429` past 30 searches a minute per user |
 | `POST` | `/requests` | cookie | `{foreign_album_id}` (MusicBrainz release group). New to Lidarr: added monitored (its artist monitored with nothing else) and searched; `201` `searching`. Already in Lidarr with every track on disk: those files are imported, nothing is searched; `201` `importing`. With only some tracks: those are imported now and the rest is searched; `201` `searching`. Already requested: `200` with that request, nothing sent to Lidarr. `404` unknown album |
 | `GET` | `/requests?scope=mine\|all` | cookie | Newest first, `limit`/`offset`; `all` is admin only (`403`) |

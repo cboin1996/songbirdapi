@@ -25,6 +25,7 @@ from songbirdapi.models import LidarrRequest, LidarrRequestEvent, Song, UserSong
 from songbirdapi.routers import lidarr as lidarr_router
 from songbirdapi.routes import (
     AUTH_LOGIN,
+    LIDARR_ENABLED,
     LIDARR_REQUESTS,
     LIDARR_SEARCH,
     LIDARR_WEBHOOK,
@@ -320,6 +321,28 @@ async def create_request(test_client, user, fake_lidarr, title, artist):
 
 
 # --- 1. off by default ----------------------------------------------------
+
+
+async def test_enabled_says_off_without_a_404(test_client, regular_user):
+    # The web app asks on every download page; a 404 would log a console error.
+    cookies = await login(test_client, regular_user)
+    resp = await test_client.get(LIDARR_ENABLED, cookies=cookies)
+    assert resp.status_code == 200
+    assert resp.json() == {"enabled": False}
+
+
+async def test_enabled_says_on_when_configured(
+    test_client, regular_user, cfg, monkeypatch
+):
+    monkeypatch.setattr(lidarr_router, "_cfg", cfg)
+    cookies = await login(test_client, regular_user)
+    resp = await test_client.get(LIDARR_ENABLED, cookies=cookies)
+    assert resp.status_code == 200
+    assert resp.json() == {"enabled": True}
+
+
+async def test_enabled_needs_a_login(test_client):
+    assert (await test_client.get(LIDARR_ENABLED)).status_code == 401
 
 
 async def test_routes_404_when_lidarr_not_configured(test_client, regular_user):

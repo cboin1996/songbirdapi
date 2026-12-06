@@ -1,6 +1,6 @@
 """Album requests through Lidarr: search, request, status, retry, webhook.
 
-Every route answers 404 unless ``lidarr_url`` is set.
+Every route but ``/enabled`` answers 404 unless ``lidarr_url`` is set.
 """
 
 import hmac
@@ -158,6 +158,15 @@ async def _out(
     names = await _usernames(db, [req])
     show = viewer is None or req.user_id == viewer.id or viewer.role == Role.admin
     return service.public(req, events, names.get(req.user_id), show_user=show)
+
+
+# --- enabled --------------------------------------------------------------
+
+
+@router.get("/enabled")
+async def enabled(current_user: User = Depends(get_current_user)):
+    """Whether album requests are on, so the web app can show them without a 404."""
+    return {"enabled": _cfg is not None}
 
 
 # --- search ---------------------------------------------------------------

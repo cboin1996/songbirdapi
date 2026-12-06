@@ -233,6 +233,7 @@ def share_save_playlist_path(token: str) -> str:
 
 # Lidarr album requests (mounted only when lidarr_url is set)
 LIDARR = f"{V1}/lidarr"
+LIDARR_ENABLED = f"{LIDARR}/enabled"
 LIDARR_SEARCH = f"{LIDARR}/search"
 LIDARR_REQUESTS = f"{LIDARR}/requests"
 LIDARR_WEBHOOK = f"{LIDARR}/webhook"

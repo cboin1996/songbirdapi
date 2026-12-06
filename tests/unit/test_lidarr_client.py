@@ -1,0 +1,215 @@
+"""Lidarr and Transmission HTTP clients, against a fake session (no network)."""
+
+import pytest
+import requests
+from songbirdapi.lidarr.client import (
+    LidarrClient,
+    LidarrError,
+    LidarrUnavailable,
+    build_add_album_body,
+)
+from songbirdapi.lidarr.transmission import TransmissionClient, TransmissionUnavailable
+
+
+class FakeResp:
+    def __init__(self, status=200, body=None, headers=None):
+        self.status_code = status
+        self._body = body
+        self.headers = headers or {}
+        self.text = "" if body is None else str(body)
+
+    def json(self):
+        return self._body
+
+
+class FakeSession:
+    """Records every call; answers from a queue of responses (or raises)."""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def request(self, method, url, **kw):
+        self.calls.append((method, url, kw))
+        nxt = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+
+def lidarr(*responses):
+    session = FakeSession(*responses)
+    return LidarrClient("http://lidarr:8686", "key", session=session), session
+
+
+LOOKUP_ITEM = {
+    "title": "SOUR",
+    "foreignAlbumId": "2ae2e504-7116-4b4f-b632-9748bb18ccd2",
+    "artistId": 0,
+    "artist": {
+        "artistName": "Olivia Rodrigo",
+        "foreignArtistId": "6925db17-f35e-42f3-a4eb-84ee6bf5d4b0",
+    },
+    "releaseDate": "2021-05-21T00:00:00Z",
+    "releases": [{"trackCount": 11, "monitored": True}],
+    "images": [{"coverType": "cover", "remoteUrl": "https://img/cover.jpg"}],
+}
+
+
+# --- Lidarr --------------------------------------------------------------
+
+
+async def test_sends_api_key_and_timeout():
+    client, session = lidarr(FakeResp(200, []))
+    await client.lookup("olivia rodrigo sour")
+    method, url, kw = session.calls[0]
+    assert method == "GET"
+    assert url == "http://lidarr:8686/api/v1/album/lookup"
+    assert kw["params"] == {"term": "olivia rodrigo sour"}
+    assert kw["headers"]["X-Api-Key"] == "key"
+    assert kw["timeout"]
+
+
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+async def test_busy_upstream_is_unavailable(status):
+    client, _ = lidarr(FakeResp(status, {"message": "Too many requests"}))
+    with pytest.raises(LidarrUnavailable):
+        await client.lookup("x y")
+
+
+async def test_timeout_is_unavailable():
+    client, _ = lidarr(requests.Timeout("slow"))
+    with pytest.raises(LidarrUnavailable):
+        await client.lookup("x y")
+
+
+async def test_connection_error_is_unavailable():
+    client, _ = lidarr(requests.ConnectionError("down"))
+    with pytest.raises(LidarrUnavailable):
+        await client.lookup("x y")
+
+
+async def test_client_error_is_lidarr_error():
+    client, _ = lidarr(FakeResp(400, [{"errorMessage": "bad"}]))
+    with pytest.raises(LidarrError):
+        await client.lookup("x y")
+
+
+async def test_lookup_is_cached_per_query():
+    client, session = lidarr(FakeResp(200, [LOOKUP_ITEM]))
+    a = await client.lookup("Olivia Rodrigo SOUR")
+    b = await client.lookup("  olivia   rodrigo sour ")
+    assert a == b == [LOOKUP_ITEM]
+    assert len(session.calls) == 1
+
+
+async def test_failed_lookup_is_not_cached():
+    client, session = lidarr(FakeResp(429, {}), FakeResp(200, [LOOKUP_ITEM]))
+    with pytest.raises(LidarrUnavailable):
+        await client.lookup("sour")
+    assert await client.lookup("sour") == [LOOKUP_ITEM]
+    assert len(session.calls) == 2
+
+
+def test_add_album_body_monitors_only_that_album():
+    body = build_add_album_body(
+        LOOKUP_ITEM,
+        quality_profile_id=3,
+        metadata_profile_id=2,
+        root_folder="/music/",
+    )
+    mbid = LOOKUP_ITEM["foreignAlbumId"]
+    assert body["foreignAlbumId"] == mbid
+    assert body["monitored"] is True
+    artist = body["artist"]
+    assert artist["foreignArtistId"] == LOOKUP_ITEM["artist"]["foreignArtistId"]
+    assert artist["qualityProfileId"] == 3
+    assert artist["metadataProfileId"] == 2
+    assert artist["rootFolderPath"] == "/music/"
+    assert artist["monitored"] is True
+    assert artist["monitorNewItems"] == "none"
+    # "none" alone unmonitors the requested album too: the list must name it
+    assert artist["addOptions"]["albumsToMonitor"] == [mbid]
+    assert artist["addOptions"]["searchForMissingAlbums"] is False
+
+
+async def test_album_search_command():
+    client, session = lidarr(FakeResp(201, {"id": 77, "status": "queued"}))
+    cmd = await client.album_search([5])
+    assert cmd["id"] == 77
+    method, url, kw = session.calls[0]
+    assert (method, url) == ("POST", "http://lidarr:8686/api/v1/command")
+    assert kw["json"] == {"name": "AlbumSearch", "albumIds": [5]}
+
+
+async def test_monitor_album():
+    client, session = lidarr(FakeResp(202, []))
+    await client.monitor([5])
+    method, url, kw = session.calls[0]
+    assert (method, url) == ("PUT", "http://lidarr:8686/api/v1/album/monitor")
+    assert kw["json"] == {"albumIds": [5], "monitored": True}
+
+
+async def test_remove_queue_blocklists():
+    client, session = lidarr(FakeResp(200, {}))
+    await client.remove_queue(9)
+    method, url, kw = session.calls[0]
+    assert (method, url) == ("DELETE", "http://lidarr:8686/api/v1/queue/9")
+    assert kw["params"]["blocklist"] == "true"
+    assert kw["params"]["removeFromClient"] == "true"
+
+
+# --- Transmission --------------------------------------------------------
+
+
+async def test_transmission_session_handshake_and_hash_case():
+    rpc_ok = FakeResp(
+        200,
+        {
+            "result": "success",
+            "arguments": {"torrents": [{"hashString": "abc123", "percentDone": 0.5}]},
+        },
+    )
+    session = FakeSession(
+        FakeResp(409, None, {"X-Transmission-Session-Id": "sid-1"}), rpc_ok
+    )
+    client = TransmissionClient("http://tx:9091/transmission/rpc", session=session)
+    torrents = await client.torrents(["ABC123"])
+    assert torrents == {"abc123": {"hashString": "abc123", "percentDone": 0.5}}
+    assert len(session.calls) == 2
+    _, _, retry = session.calls[1]
+    assert retry["headers"]["X-Transmission-Session-Id"] == "sid-1"
+    assert retry["json"]["method"] == "torrent-get"
+    assert retry["json"]["arguments"]["ids"] == ["abc123"]
+
+
+async def test_transmission_reuses_session_id():
+    ok = FakeResp(200, {"result": "success", "arguments": {"torrents": []}})
+    session = FakeSession(
+        FakeResp(409, None, {"X-Transmission-Session-Id": "sid-1"}), ok, ok
+    )
+    client = TransmissionClient("http://tx:9091/transmission/rpc", session=session)
+    await client.torrents(["a"])
+    await client.torrents(["b"])
+    assert len(session.calls) == 3
+
+
+async def test_transmission_no_hashes_makes_no_call():
+    session = FakeSession(FakeResp(200, {}))
+    client = TransmissionClient("http://tx:9091/transmission/rpc", session=session)
+    assert await client.torrents([]) == {}
+    assert session.calls == []
+
+
+async def test_transmission_down_is_unavailable():
+    session = FakeSession(requests.ConnectionError("down"))
+    client = TransmissionClient("http://tx:9091/transmission/rpc", session=session)
+    with pytest.raises(TransmissionUnavailable):
+        await client.torrents(["a"])
+
+
+async def test_transmission_rpc_failure_is_unavailable():
+    session = FakeSession(FakeResp(200, {"result": "no such method"}))
+    client = TransmissionClient("http://tx:9091/transmission/rpc", session=session)
+    with pytest.raises(TransmissionUnavailable):
+        await client.torrents(["a"])

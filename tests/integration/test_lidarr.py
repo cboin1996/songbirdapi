@@ -82,6 +82,7 @@ class FakeLidarr:
         self.command_state = {}
         self.calls = []
         self.unmonitored_artists = set()  # artist ids Lidarr reports unmonitored
+        self.on_remove = None  # async hook run inside remove_queue
         # the database is shared across tests and runs: unique ids per fake
         self._next_album = random.randint(10**6, 10**9)
         self._next_cmd = 500
@@ -180,6 +181,11 @@ class FakeLidarr:
 
     async def remove_queue(self, queue_id):
         self._call("remove_queue", queue_id)
+        if self.on_remove:
+            await self.on_remove(queue_id)
+
+    async def grab_release(self, guid, indexer_id):
+        self._call("grab_release", guid, indexer_id)
 
 
 class FakeTransmission:
@@ -1267,6 +1273,7 @@ async def test_retry_drops_only_its_own_download_and_never_deletes_data(
     fake_lidarr.history_records.append(
         grab(lidarr_id, f"STUCK{tag}".upper(), datetime.now(timezone.utc))
     )
+    fake_lidarr.releases_by_album[lidarr_id] = [release(f"other{tag}", 7)]
     resp = await test_client.post(
         lidarr_request_retry_path(body["id"]), cookies=cookies
     )
@@ -1277,6 +1284,162 @@ async def test_retry_drops_only_its_own_download_and_never_deletes_data(
     # the dropped download's grab never flips the request back
     await poller.tick(cfg, fake_lidarr, fake_tx)
     assert (await get_request(body["id"])).status == "searching"
+
+
+def release(guid, indexer_id, info_hash=None, title=None, approved=True, **kw):
+    return {
+        "guid": guid,
+        "indexerId": indexer_id,
+        "indexer": f"ix{indexer_id}",
+        "infoHash": info_hash,
+        "title": title or f"Release {guid}",
+        "approved": approved,
+        "rejections": [] if approved else ["Not enough seeders: 0. Minimum seeders: 1"],
+        "seeders": kw.get("seeders", 10),
+    }
+
+
+async def stalled_request(test_client, user, fake_lidarr, tag):
+    body, album_mbid, cookies = await create_request(
+        test_client, user, fake_lidarr, f"Dead {tag}", f"Q {tag}"
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    await set_state(
+        body["id"],
+        status="downloading",
+        download_id=f"dead{tag}",
+        last_search_at=ago(hours=1),
+        detail={"release": {"title": f"Dead.Release.{tag}", "indexer": "extra"}},
+    )
+    fake_lidarr.queue_records.append(
+        {
+            "id": 91,
+            "albumId": lidarr_id,
+            "downloadId": f"DEAD{tag}".upper(),
+            "trackedDownloadState": "downloading",
+        }
+    )
+    return body, lidarr_id, cookies
+
+
+async def test_retry_of_a_stalled_download_grabs_a_different_release(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    # Lidarr's blocklist can miss a torrent (some indexers give it a new
+    # publish date on every search), and its own search then grabs the same
+    # dead torrent again. The retry picks the next usable release itself.
+    tag = uuid.uuid4().hex[:6]
+    body, lidarr_id, cookies = await stalled_request(
+        test_client, regular_user, fake_lidarr, tag
+    )
+    fake_lidarr.releases_by_album[lidarr_id] = [
+        # Lidarr's order: the dead torrent again, by hash and by title
+        release("g1", 3, info_hash=f"dead{tag}"),
+        release("g2", 4, title=f"Dead.Release.{tag}"),
+        release("g3", 5, approved=False),
+        release("g4", 6),
+    ]
+    fake_lidarr.releases_by_album[lidarr_id][1]["indexer"] = "extra"
+    searches = fake_lidarr.calls.count(("album_search", ([lidarr_id],)))
+    resp = await test_client.post(
+        lidarr_request_retry_path(body["id"]), cookies=cookies
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "searching"
+    assert [c[1] for c in fake_lidarr.calls if c[0] == "grab_release"] == [("g4", 6)]
+    assert fake_lidarr.calls.count(("album_search", ([lidarr_id],))) == searches
+    req = await get_request(body["id"])
+    assert req.status == "searching"
+    # the poller doesn't run its own check on top
+    assert req.detail["auto_checked"] is True
+
+
+async def test_retry_says_so_when_the_stalled_release_is_the_only_one(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    tag = uuid.uuid4().hex[:6]
+    body, lidarr_id, cookies = await stalled_request(
+        test_client, regular_user, fake_lidarr, tag
+    )
+    fake_lidarr.releases_by_album[lidarr_id] = [
+        release("g1", 3, info_hash=f"DEAD{tag}"),
+        release("g2", 4, approved=False),
+    ]
+    resp = await test_client.post(
+        lidarr_request_retry_path(body["id"]), cookies=cookies
+    )
+    assert resp.status_code == 200, resp.text
+    assert "grab_release" not in fake_lidarr.names()
+    req = await get_request(body["id"])
+    assert req.status == "failed"
+    assert req.reason == "all_rejected"
+    assert "stalled" in req.detail["problem"]
+
+
+async def test_retry_records_the_dropped_download_before_lidarr_reports_it_failed(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    # removing a queue item makes Lidarr send DownloadFailure at once; it
+    # must not fail the request that is being retried
+    tag = uuid.uuid4().hex[:6]
+    body, lidarr_id, cookies = await stalled_request(
+        test_client, regular_user, fake_lidarr, tag
+    )
+    fake_lidarr.releases_by_album[lidarr_id] = [release("g9", 9)]
+
+    async def lidarr_reports_failure(queue_id):
+        resp = await test_client.post(
+            LIDARR_WEBHOOK,
+            json={"eventType": "DownloadFailure", "downloadId": f"DEAD{tag}"},
+            headers=HOOK,
+        )
+        assert resp.status_code == 202
+
+    fake_lidarr.on_remove = lidarr_reports_failure
+    resp = await test_client.post(
+        lidarr_request_retry_path(body["id"]), cookies=cookies
+    )
+    assert resp.status_code == 200, resp.text
+    req = await get_request(body["id"])
+    assert req.status == "searching"
+    async with read_db() as db:
+        kinds = (
+            (
+                await db.execute(
+                    select(LidarrRequestEvent.kind).where(
+                        LidarrRequestEvent.request_id == body["id"]
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert "failed" not in kinds
+
+
+async def test_webhook_ignores_a_grab_of_a_dropped_download(
+    test_client, regular_user, fake_lidarr, lidarr_on
+):
+    tag = uuid.uuid4().hex[:6]
+    body, album_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, f"Again {tag}", f"R {tag}"
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    await set_state(body["id"], detail={"dropped": [f"dead{tag}"]})
+    resp = await test_client.post(
+        LIDARR_WEBHOOK,
+        json={
+            "eventType": "Grab",
+            "downloadId": f"DEAD{tag}",
+            "albums": [{"id": lidarr_id, "mbId": album_mbid}],
+            "release": {"releaseTitle": "Dead.Again", "indexer": "extra"},
+        },
+        headers=HOOK,
+    )
+    assert resp.status_code == 202
+    req = await get_request(body["id"])
+    assert req.status == "searching"
+    assert req.download_id is None
 
 
 async def test_retry_leaves_finished_or_shared_downloads_alone(

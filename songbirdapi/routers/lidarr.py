@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import albums
 from ..dependencies import get_current_user, get_db, load_settings
 from ..lidarr import config as lidarr_config
-from ..lidarr import importer, service
+from ..lidarr import importer, poller, service
 from ..lidarr.client import (
     LidarrClient,
     LidarrError,
@@ -518,6 +518,7 @@ async def retry_request(
             background.add_task(_import_from_lidarr, cfg, client, req.id)
             await db.refresh(req)
             return await _out(db, req, viewer=current_user)
+        dropping = False
         if download_id:
             mine = [
                 q
@@ -537,9 +538,16 @@ async def retry_request(
                     detail="the download finished but Lidarr hasn't imported it; "
                     "ask an admin to look in Lidarr",
                 )
-            for q in mine:
-                await client.remove_queue(q["id"])
-        command = await client.album_search([album_id])
+            if mine:
+                # recorded first: removing it makes Lidarr send DownloadFailure
+                async with service.locked(req.id) as (ldb, locked_req):
+                    service.drop(locked_req, download_id)
+                for q in mine:
+                    await client.remove_queue(q["id"])
+                dropping = True
+        # After dropping a download, pick the next release ourselves: Lidarr's
+        # blocklist can miss a torrent and grab the same dead one again.
+        command = None if dropping else await client.album_search([album_id])
     except LidarrUnavailable as exc:
         await _unclaim(db, req.id, "last_search_at", previous)
         raise _unavailable(exc)
@@ -547,15 +555,20 @@ async def retry_request(
         await _unclaim(db, req.id, "last_search_at", previous)
         raise HTTPException(status_code=502, detail="lidarr refused the retry") from exc
     async with service.locked(req.id) as (ldb, locked_req):
-        dropped = list((locked_req.detail or {}).get("dropped") or [])
-        if download_id and download_id not in dropped:
-            dropped.append(download_id)
         locked_req.download_id = None
-        service.set_detail(locked_req, dropped=dropped[-20:])
         service.searched(ldb, locked_req, command)
+        if dropping:
+            # the background pick is this search's check
+            service.set_detail(locked_req, auto_checked=True)
         service.add_event(
-            ldb, locked_req, "retried", "retried", {"by": current_user.username}
+            ldb,
+            locked_req,
+            "retried",
+            "retried: looking for a different release" if dropping else "retried",
+            {"by": current_user.username},
         )
+    if dropping:
+        background.add_task(_grab_another, client, req.id)
     await db.refresh(req)
     return await _out(db, req, viewer=current_user)
 
@@ -596,6 +609,13 @@ async def check_request(
     return await _out(db, req, viewer=current_user)
 
 
+async def _grab_another(client: LidarrClient, request_id: str) -> None:
+    try:
+        await poller.grab_another(client, request_id)
+    except Exception:  # a background task has no caller to tell
+        logger.exception("lidarr: picking a release for %s failed", request_id)
+
+
 # --- webhook --------------------------------------------------------------
 
 
@@ -629,8 +649,14 @@ async def webhook(
         background.add_task(importer.import_download, cfg, payload)
         return Response(status_code=202)
     if event in ("DownloadFailure", "ImportFailure"):
-        req = await service.by_download_id(db, str(payload.get("downloadId") or ""))
-        if req and req.status in service.OPEN:
+        download_id = str(payload.get("downloadId") or "").lower()
+        req = await service.by_download_id(db, download_id)
+        # a download the request dropped (its own retry removed it) is no news
+        if (
+            req
+            and req.status in service.OPEN
+            and download_id not in service.dropped(req)
+        ):
             if event == "DownloadFailure":
                 service.fail(
                     db,
@@ -660,6 +686,8 @@ async def _on_grab(db: AsyncSession, payload: dict) -> None:
         )
         if req is None or req.status not in ("searching", "downloading", "failed"):
             continue
+        if download_id and download_id in service.dropped(req):
+            continue  # the torrent this request gave up on, grabbed again
         info = {
             "title": release.get("releaseTitle"),
             "indexer": release.get("indexer"),

@@ -278,3 +278,78 @@ async def run(
         except Exception:
             logger.exception("lidarr poll failed")
         await asyncio.sleep(cfg.poll_seconds)
+
+
+async def grab_another(client: LidarrClient, request_id: str) -> None:
+    """After a retry dropped a download: grab the best other usable release.
+
+    Lidarr's blocklist can miss a torrent (some indexers give it a new
+    publish date on every search), and its own search would grab the same
+    dead torrent again. Releases are taken in Lidarr's order of preference;
+    the dropped ones are skipped by info hash and by title and indexer.
+    """
+    async with service.locked(request_id, ("searching",)) as (db, req):
+        if req is None:
+            return
+        album = req.lidarr_album_id
+    try:
+        releases = await client.releases(album)
+    except LidarrError as exc:
+        async with service.locked(request_id, ("searching",)) as (db, req):
+            if req is not None:
+                service.fail(
+                    db, req, "lidarr_error", f"Lidarr couldn't search again: {exc}"
+                )
+        return
+    pick = None
+    async with service.locked(request_id, ("searching",)) as (db, req):
+        if req is None:
+            return
+        others = [r for r in releases if not service.is_dropped_release(req, r)]
+        usable = [
+            r
+            for r in others
+            if r.get("approved")
+            and r.get("guid")
+            and isinstance(r.get("indexerId"), int)
+        ]
+        if usable:
+            pick = usable[0]
+            service.set_detail(req, releases_found=len(releases))
+            service.add_event(
+                db,
+                req,
+                "picked",
+                f"asking Lidarr for {pick.get('title')}",
+                {"title": pick.get("title"), "indexer": pick.get("indexer")},
+            )
+        elif len(others) < len(releases):
+            summary = st.summarize_releases(others)
+            msg = "the only usable release is the one that stalled"
+            if summary["rejections"]:
+                msg += "; the rest: " + ", ".join(
+                    f"{r['reason']} ({r['count']})" for r in summary["rejections"]
+                )
+            req.last_check_at = service.now()
+            service.set_detail(
+                req,
+                releases_found=len(releases),
+                rejections=summary["rejections"],
+            )
+            service.add_event(db, req, "checked", msg, summary)
+            service.fail(db, req, "all_rejected", msg)
+        else:
+            service.apply_check(db, req, others)
+    if pick is None:
+        return
+    try:
+        await client.grab_release(pick["guid"], pick["indexerId"])
+    except LidarrError as exc:
+        async with service.locked(request_id, ("searching",)) as (db, req):
+            if req is not None:
+                service.fail(
+                    db,
+                    req,
+                    "lidarr_error",
+                    f"Lidarr couldn't grab {pick.get('title')}: {exc}",
+                )

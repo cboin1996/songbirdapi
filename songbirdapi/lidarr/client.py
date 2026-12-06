@@ -256,6 +256,12 @@ class LidarrClient:
             return found.get("records") or []
         return found or []
 
+    async def grab_release(self, guid: str, indexer_id: int) -> None:
+        """Grab one release from the last live search (Lidarr caches it 30 min)."""
+        await self._request(
+            "POST", "/release", json={"guid": guid, "indexerId": indexer_id}
+        )
+
     async def releases(self, album_id: int) -> list[dict]:
         """Live search of every indexer for this album, with rejection reasons."""
         found = await self._request(

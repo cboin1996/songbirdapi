@@ -31,6 +31,7 @@ INTERNAL = (
     "gone_since",
     "check_errors",
     "artist_added",
+    "dropped_releases",
 )
 
 
@@ -152,6 +153,38 @@ async def by_album(
     return None
 
 
+def dropped(req: LidarrRequest) -> list[str]:
+    """Download ids this request gave up on (lower case)."""
+    return list((req.detail or {}).get("dropped") or [])
+
+
+def drop(req: LidarrRequest, download_id: str) -> None:
+    """Remember a download the request gives up on, and its release.
+
+    Recorded before Lidarr is told to remove it, so the DownloadFailure (and
+    any re-grab of the same torrent) Lidarr sends next is ignored.
+    """
+    ids = dropped(req)
+    if download_id not in ids:
+        ids.append(download_id)
+    releases = list((req.detail or {}).get("dropped_releases") or [])
+    rel = (req.detail or {}).get("release") or {}
+    if rel.get("title"):
+        releases.append({"title": rel["title"], "indexer": rel.get("indexer")})
+    set_detail(req, dropped=ids[-20:], dropped_releases=releases[-20:])
+
+
+def is_dropped_release(req: LidarrRequest, release: dict) -> bool:
+    """A release from a live search that is one this request gave up on."""
+    if (release.get("infoHash") or "").lower() in dropped(req):
+        return True
+    return any(
+        r.get("title") == release.get("title")
+        and (r.get("indexer") or "").lower() == (release.get("indexer") or "").lower()
+        for r in (req.detail or {}).get("dropped_releases") or []
+    )
+
+
 def searched(db: AsyncSession, req: LidarrRequest, command: dict | None) -> None:
     """Record a search Lidarr just started (the caller already ran it)."""
     req.status, req.reason = "searching", None
@@ -159,7 +192,7 @@ def searched(db: AsyncSession, req: LidarrRequest, command: dict | None) -> None
     keep = {
         k: v
         for k, v in (req.detail or {}).items()
-        if k in ("release", "dropped", "files", "artist_added")
+        if k in ("release", "dropped", "dropped_releases", "files", "artist_added")
     }
     req.detail = {
         **keep,

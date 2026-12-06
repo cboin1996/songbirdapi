@@ -481,3 +481,91 @@ class ErrorLog(Base):
     )
 
     __table_args__ = (Index("idx_error_logs_timestamp", "timestamp"),)
+
+
+LIDARR_STATUSES = ("searching", "downloading", "importing", "imported", "failed")
+
+
+class LidarrRequest(Base):
+    """An album asked of Lidarr, from a Songbird user or from Lidarr itself.
+
+    One row per album (MusicBrainz release group). ``detail`` holds the latest
+    plain-language snapshot (release, progress, peers, problem...).
+    """
+
+    __tablename__ = "lidarr_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('searching','downloading','importing','imported','failed')",
+            name="ck_lidarr_requests_status",
+        ),
+        Index("ix_lidarr_requests_status", "status"),
+        Index("ix_lidarr_requests_user_created", "user_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    # Null when Lidarr imported the album without a Songbird request.
+    user_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    foreign_album_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    lidarr_album_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    artist: Mapped[str] = mapped_column(Text, nullable=False)
+    year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cover_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    detail: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    download_id: Mapped[str | None] = mapped_column(Text, nullable=True, index=True)
+    album_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("albums.id", ondelete="SET NULL"), nullable=True
+    )
+    tracks_total: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    tracks_imported: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    tracks_existing: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    tracks_private: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    last_search_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_check_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class LidarrRequestEvent(Base):
+    """One line of a request's timeline."""
+
+    __tablename__ = "lidarr_request_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("lidarr_requests.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    data: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )

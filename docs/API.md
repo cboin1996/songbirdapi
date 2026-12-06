@@ -181,6 +181,22 @@ Song links last 7 days; links that expired over a day ago are deleted when the n
 
 `track_count`: the iTunes album's. An album with no provider stores none; these routes report one from its listed songs' `trackCount` tags when they agree (per disc: counts are added up, every disc needs a song, no disc holds more songs than its count or one twice), else null. An iTunes album first seen through a multi-disc song stores none until the missing-tracks check.
 
+## lidarr — `/v1/lidarr` (`routers/lidarr.py`)
+
+Album requests through a Lidarr server. Every route answers `404` unless `LIDARR_URL` is set. Any signed-in user can search and request; imported albums are shared originals, like any import that passes the publish bar.
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| `GET` | `/search?q=` | cookie | Albums from Lidarr's metadata (2–200 chars, 25 max): title, artist, year, track count, cover, `request` (id + status if already requested) and `in_songbird` (album id + songs the caller can see). `503 "music search is busy, try again in a minute"` when Lidarr or its metadata server is slow or rate limiting |
+| `POST` | `/requests` | cookie | `{foreign_album_id}` (MusicBrainz release group). Adds the album to Lidarr monitored (adding the artist with nothing else monitored) and starts a search. `201` new, `200` when the album is already requested (same request back, nothing sent to Lidarr) |
+| `GET` | `/requests?scope=mine\|all` | cookie | Newest first, `limit`/`offset`; `all` is admin only (`403`) |
+| `GET` | `/requests/{id}` | cookie | One request with its `events` timeline |
+| `POST` | `/requests/{id}/retry` | cookie | Requester or admin. Drops a stuck download (blocklisting that release) and searches again. `429` within 30 min of the last search, `409` once downloaded |
+| `POST` | `/requests/{id}/check` | cookie | Live search of every indexer to say why nothing was grabbed (no releases, or what rejected them). `429` within 30 min |
+| `POST` | `/webhook` | `X-Songbird-Token` | Lidarr's webhook connection. `202` for Grab, Download, DownloadFailure, ImportFailure; `204` for Test and other events; `401` on a bad or unset secret |
+
+A request's `status` is `searching`, `downloading`, `importing`, `imported` or `failed`; a failed one has a `reason`: `no_releases`, `all_rejected`, `download_failed`, `import_failed` or `lidarr_error`. `detail` carries what the user needs to see without access to the server: `release` (title, indexer, size), `progress`, `eta_s`, `speed_bps`, `peers`, `seeders`, `stalled`/`stalled_since`, `problem` (plain text such as "no peers to download from"), and `releases_found`/`rejections` after a check. Peers, seeders, speed and torrent errors need `TRANSMISSION_URL`. `tracks_imported`, `tracks_existing` (already in Songbird, left untouched) and `tracks_private` (imported but missing tags, so only the importer sees them) count the import. Nothing searches again on its own: a failed request waits for a retry.
+
 ## version (`routers/version.py`)
 
 | Method | Path | Auth | Purpose |
@@ -192,6 +208,10 @@ Song links last 7 days; links that expired over a day ago are deleted when the n
 For request bodies, response models, status codes, validation rules, and field types, **always check `/docs`**. Pydantic models in each router (`LoginBody`, `DownloadBody`, `EditJobResponse`, etc.) are exported into the OpenAPI document at runtime.
 
 ## Migrations in this release
+
+One Alembic revision: `e7a1c3d5f902` adds `lidarr_requests` and `lidarr_request_events`. New tables only.
+
+### Editor artwork
 
 One Alembic revision: `b4e2a7c9d311` adds `edit_jobs.artwork_failed` (false by default).
 

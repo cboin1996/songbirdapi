@@ -150,13 +150,54 @@ async def test_monitor_album():
     assert kw["json"] == {"albumIds": [5], "monitored": True}
 
 
-async def test_remove_queue_blocklists():
+async def test_remove_queue_blocklists_and_never_deletes_data():
     client, session = lidarr(FakeResp(200, {}))
     await client.remove_queue(9)
     method, url, kw = session.calls[0]
     assert (method, url) == ("DELETE", "http://lidarr:8686/api/v1/queue/9")
     assert kw["params"]["blocklist"] == "true"
-    assert kw["params"]["removeFromClient"] == "true"
+    # removeFromClient=true makes Transmission delete the downloaded data
+    assert kw["params"]["removeFromClient"] == "false"
+
+
+async def test_trackfiles_and_album():
+    client, session = lidarr(FakeResp(200, [{"path": "/music/a/1.mp3"}]))
+    assert await client.trackfiles(5) == [{"path": "/music/a/1.mp3"}]
+    method, url, kw = session.calls[0]
+    assert (method, url) == ("GET", "http://lidarr:8686/api/v1/trackfile")
+    assert kw["params"] == {"albumId": 5}
+    client, session = lidarr(
+        FakeResp(200, {"id": 5, "statistics": {"trackFileCount": 2}})
+    )
+    assert (await client.album(5))["statistics"]["trackFileCount"] == 2
+    assert session.calls[0][1] == "http://lidarr:8686/api/v1/album/5"
+
+
+async def test_whole_queue_when_album_ids_none():
+    client, session = lidarr(FakeResp(200, []))
+    await client.queue(None)
+    assert "albumIds" not in session.calls[0][2]["params"]
+
+
+async def test_identical_lookups_in_flight_share_one_call():
+    import asyncio
+    import threading
+
+    gate = threading.Event()
+
+    class SlowSession(FakeSession):
+        def request(self, method, url, **kw):
+            gate.wait(2)
+            return super().request(method, url, **kw)
+
+    session = SlowSession(FakeResp(200, [{"foreignAlbumId": "x"}]))
+    client = LidarrClient("http://lidarr:8686", "k", session=session)
+    first = asyncio.ensure_future(client.lookup("Sour"))
+    second = asyncio.ensure_future(client.lookup(" sour "))
+    await asyncio.sleep(0.05)
+    gate.set()
+    assert await first == await second == [{"foreignAlbumId": "x"}]
+    assert len(session.calls) == 1
 
 
 # --- Transmission --------------------------------------------------------

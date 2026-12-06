@@ -6,9 +6,11 @@ raises ``LidarrUnavailable`` so routes can answer 503 instead of 500.
 """
 
 import asyncio
+import functools
 import logging
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -20,6 +22,9 @@ RELEASE_TIMEOUT = (3, 120)
 LOOKUP_TTL_S = 600
 LOOKUP_MAX = 128
 _BUSY = {429, 502, 503, 504}
+# Lidarr calls get their own few threads: a slow Lidarr (a live release search
+# can take minutes) must never starve the default pool logins use.
+_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lidarr")
 
 
 class LidarrError(Exception):
@@ -73,6 +78,7 @@ class LidarrClient:
         self.api_key = api_key
         self.session = session or requests.Session()
         self._lookups: OrderedDict[str, tuple[float, list]] = OrderedDict()
+        self._inflight: dict[str, asyncio.Future] = {}
 
     def _call(self, method: str, path: str, *, params=None, json=None, timeout=TIMEOUT):
         try:
@@ -100,7 +106,10 @@ class LidarrClient:
             return None
 
     async def _request(self, method: str, path: str, **kw):
-        return await asyncio.to_thread(self._call, method, path, **kw)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            _POOL, functools.partial(self._call, method, path, **kw)
+        )
 
     # --- lookups ----------------------------------------------------------
 
@@ -111,7 +120,15 @@ class LidarrClient:
         if hit and time.monotonic() - hit[0] < LOOKUP_TTL_S:
             self._lookups.move_to_end(key)
             return hit[1]
-        found = await self._request("GET", "/album/lookup", params={"term": term}) or []
+        # identical searches in flight share one call to the metadata server
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.ensure_future(
+                self._request("GET", "/album/lookup", params={"term": term})
+            )
+            self._inflight[key] = task
+            task.add_done_callback(lambda _t: self._inflight.pop(key, None))
+        found = await asyncio.shield(task) or []
         self._lookups[key] = (time.monotonic(), found)
         while len(self._lookups) > LOOKUP_MAX:
             self._lookups.popitem(last=False)
@@ -167,13 +184,17 @@ class LidarrClient:
         )
 
     async def remove_queue(self, queue_id: int) -> None:
-        """Drop a stuck download and blocklist that release so a retry picks another."""
+        """Stop tracking a stuck download and blocklist that release.
+
+        ``removeFromClient=false``: the torrent and anything it downloaded stay
+        in the download client. Songbird never deletes downloaded files.
+        """
         await self._request(
             "DELETE",
             f"/queue/{queue_id}",
             params={
                 "blocklist": "true",
-                "removeFromClient": "true",
+                "removeFromClient": "false",
                 "skipRedownload": "true",
             },
         )
@@ -183,15 +204,25 @@ class LidarrClient:
     async def command(self, command_id: int) -> dict:
         return await self._request("GET", f"/command/{command_id}")
 
-    async def queue(self, album_ids: list[int]) -> list[dict]:
-        if not album_ids:
+    async def queue(self, album_ids: list[int] | None) -> list[dict]:
+        """Queue records for these albums; ``None`` for the whole queue."""
+        if album_ids is not None and not album_ids:
             return []
-        found = await self._request(
-            "GET",
-            "/queue/details",
-            params={"albumIds": album_ids, "includeAlbum": "false"},
-        )
+        params = {"includeAlbum": "false"}
+        if album_ids is not None:
+            params["albumIds"] = album_ids
+        found = await self._request("GET", "/queue/details", params=params)
         return found or []
+
+    async def album(self, album_id: int) -> dict:
+        """One library album, with ``statistics.trackFileCount``."""
+        return await self._request("GET", f"/album/{album_id}") or {}
+
+    async def trackfiles(self, album_id: int) -> list[dict]:
+        """The album's files in Lidarr's library (``path`` as Lidarr sees it)."""
+        return (
+            await self._request("GET", "/trackfile", params={"albumId": album_id}) or []
+        )
 
     async def history(self, album_id: int, event_type: int | None = None) -> list[dict]:
         params = {

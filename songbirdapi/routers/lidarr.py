@@ -32,7 +32,12 @@ from .. import albums
 from ..dependencies import get_current_user, get_db, load_settings
 from ..lidarr import config as lidarr_config
 from ..lidarr import importer, service
-from ..lidarr.client import LidarrClient, LidarrError, LidarrUnavailable
+from ..lidarr.client import (
+    LidarrClient,
+    LidarrError,
+    LidarrUnavailable,
+    album_term,
+)
 from ..lidarr.config import LidarrConfig
 from ..lidarr.poller import IMPORT_STUCK
 from ..lidarr.transmission import TransmissionClient
@@ -188,7 +193,7 @@ async def search(
         raise HTTPException(status_code=429, detail="too many searches, wait a minute")
     recent.append(now_s)
     try:
-        found = await client.lookup(q)
+        found = await client.lookup(album_term(q))
     except LidarrUnavailable as exc:
         raise _unavailable(exc)
     except LidarrError as exc:

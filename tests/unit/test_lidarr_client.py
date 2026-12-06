@@ -6,6 +6,7 @@ from songbirdapi.lidarr.client import (
     LidarrClient,
     LidarrError,
     LidarrUnavailable,
+    album_term,
     build_add_album_body,
 )
 from songbirdapi.lidarr.transmission import TransmissionClient, TransmissionUnavailable
@@ -264,3 +265,34 @@ async def test_monitor_artist_uses_artist_editor():
     assert method == "PUT"
     assert url == "http://lidarr:8686/api/v1/artist/editor"
     assert kw["json"] == {"artistIds": [7], "monitored": True}
+
+
+THRILLER = "f32fab67-77dd-3937-addc-9062e28e4c37"
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        THRILLER,
+        f"  {THRILLER.upper()} ",
+        f"lidarr:{THRILLER}",
+        f"https://musicbrainz.org/release-group/{THRILLER}",
+        f"musicbrainz.org/release-group/{THRILLER}?tab=releases",
+    ],
+)
+def test_album_term_turns_an_album_id_or_link_into_a_lookup_by_id(q):
+    # Lidarr fails some text searches outright; an id always finds the album.
+    assert album_term(q) == f"lidarr:{THRILLER}"
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "michael jackson thriller",
+        # a release (one pressing), not the release group Lidarr tracks
+        f"https://musicbrainz.org/release/{THRILLER}",
+        f"thriller {THRILLER}",
+    ],
+)
+def test_album_term_leaves_words_alone(q):
+    assert album_term(q) == q.strip()

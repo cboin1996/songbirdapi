@@ -359,6 +359,20 @@ async def test_routes_404_when_lidarr_not_configured(test_client, regular_user):
 # --- 2/3. search ----------------------------------------------------------
 
 
+async def test_search_by_musicbrainz_link_looks_up_that_album(
+    test_client, regular_user, lidarr_on, fake_lidarr
+):
+    mbid = "f32fab67-77dd-3937-addc-9062e28e4c37"
+    cookies = await login(test_client, regular_user)
+    resp = await test_client.get(
+        LIDARR_SEARCH,
+        params={"q": f"https://musicbrainz.org/release-group/{mbid}"},
+        cookies=cookies,
+    )
+    assert resp.status_code == 200
+    assert ("lookup", (f"lidarr:{mbid}",)) in fake_lidarr.calls
+
+
 async def test_search_requires_auth(test_client, lidarr_on):
     assert (
         await test_client.get(LIDARR_SEARCH, params={"q": "abc"})

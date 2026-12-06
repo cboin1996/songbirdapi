@@ -188,7 +188,7 @@ Album requests through a Lidarr server. Every route but `/enabled` answers `404`
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/enabled` | cookie | `{enabled}`: whether album requests are on. Always `200`, so a client can ask without a 404 |
-| `GET` | `/search?q=` | cookie | Albums from Lidarr's metadata (2–200 chars, 25 max): title, artist, year, track count, cover, `album_type`, `request` (id + status if already requested) and `in_songbird` (album id + songs the caller can see). `429` past 30 searches a minute per user |
+| `GET` | `/search?q=` | cookie | Albums from Lidarr's metadata (2–200 chars, 25 max). A MusicBrainz release-group id or link (`musicbrainz.org/release-group/<id>`) looks up that one album, for when Lidarr's text search fails on some words: title, artist, year, track count, cover, `album_type`, `request` (id + status if already requested) and `in_songbird` (album id + songs the caller can see). `429` past 30 searches a minute per user |
 | `POST` | `/requests` | cookie | `{foreign_album_id}` (MusicBrainz release group). New to Lidarr: added monitored (its artist monitored with nothing else) and searched; `201` `searching`. Already in Lidarr with every track on disk: those files are imported, nothing is searched; `201` `importing`. With only some tracks: those are imported now and the rest is searched; `201` `searching`. Already requested: `200` with that request, nothing sent to Lidarr. `404` unknown album |
 | `GET` | `/requests?scope=mine\|all` | cookie | Newest first, `limit`/`offset`; `all` is admin only (`403`) |
 | `GET` | `/requests/{id}` | cookie | One request with its `events` timeline. Who asked (`requested_by`, events' `data.by`) is shown only to the requester and admins |

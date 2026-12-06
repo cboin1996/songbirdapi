@@ -8,6 +8,7 @@ raises ``LidarrUnavailable`` so routes can answer 503 instead of 500.
 import asyncio
 import functools
 import logging
+import re
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +38,23 @@ class LidarrUnavailable(LidarrError):
 
 def _norm(term: str) -> str:
     return " ".join(term.lower().split())
+
+
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_ALBUM_ID = re.compile(
+    rf"^(?:lidarr:|(?:https?://)?(?:www\.)?musicbrainz\.org/release-group/)?({_UUID})(?:[/?#].*)?$"
+)
+
+
+def album_term(q: str) -> str:
+    """A search for one album by id when ``q`` is a MusicBrainz release-group id or link.
+
+    Lidarr's text search fails outright for some words (its metadata server
+    returns an album whose artist it can't place); ``lidarr:<id>`` always works.
+    """
+    q = q.strip()
+    m = _ALBUM_ID.match(q)
+    return f"lidarr:{m.group(1).lower()}" if m else q
 
 
 def build_add_album_body(

@@ -280,13 +280,16 @@ async def run(
         await asyncio.sleep(cfg.poll_seconds)
 
 
+WELL_SEEDED = 5
+
+
 async def grab_another(client: LidarrClient, request_id: str) -> None:
     """After a retry dropped a download: grab the best other usable release.
 
     Lidarr's blocklist can miss a torrent (some indexers give it a new
     publish date on every search), and its own search would grab the same
-    dead torrent again. Releases are taken in Lidarr's order of preference;
-    the dropped ones are skipped by info hash and by title and indexer.
+    dead torrent again. Releases are taken in Lidarr's order of preference,
+    well-seeded (5+) first; the dropped ones are skipped by info hash and by title and indexer.
     """
     async with service.locked(request_id, ("searching",)) as (db, req):
         if req is None:
@@ -314,7 +317,11 @@ async def grab_another(client: LidarrClient, request_id: str) -> None:
             and isinstance(r.get("indexerId"), int)
         ]
         if usable:
-            pick = usable[0]
+            # Lidarr ranks quality before seeders; a top pick with a couple of
+            # seeders may never start. Take the first well-seeded one in its
+            # order, else its first.
+            well = [r for r in usable if (r.get("seeders") or 0) >= WELL_SEEDED]
+            pick = (well or usable)[0]
             service.set_detail(req, releases_found=len(releases))
             service.add_event(
                 db,

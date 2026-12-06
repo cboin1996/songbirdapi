@@ -1354,6 +1354,46 @@ async def test_retry_of_a_stalled_download_grabs_a_different_release(
     assert req.detail["auto_checked"] is True
 
 
+async def test_retry_prefers_a_well_seeded_release_over_a_better_quality_dead_one(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    # seen live: Lidarr ranks quality first, so its top pick had 2 seeders
+    # and never started; a 59-seeder copy sat further down the list
+    tag = uuid.uuid4().hex[:6]
+    body, lidarr_id, cookies = await stalled_request(
+        test_client, regular_user, fake_lidarr, tag
+    )
+    fake_lidarr.releases_by_album[lidarr_id] = [
+        release("aac", 3, seeders=2),
+        release("mp3", 4, seeders=59),
+        release("mp3b", 5, seeders=80),
+    ]
+    resp = await test_client.post(
+        lidarr_request_retry_path(body["id"]), cookies=cookies
+    )
+    assert resp.status_code == 200, resp.text
+    # the first well-seeded one in Lidarr's order, not simply the most seeders
+    assert [c[1] for c in fake_lidarr.calls if c[0] == "grab_release"] == [("mp3", 4)]
+
+
+async def test_retry_falls_back_to_lidarrs_order_when_nothing_is_well_seeded(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    tag = uuid.uuid4().hex[:6]
+    body, lidarr_id, cookies = await stalled_request(
+        test_client, regular_user, fake_lidarr, tag
+    )
+    fake_lidarr.releases_by_album[lidarr_id] = [
+        release("a", 3, seeders=1),
+        release("b", 4, seeders=None),
+    ]
+    resp = await test_client.post(
+        lidarr_request_retry_path(body["id"]), cookies=cookies
+    )
+    assert resp.status_code == 200, resp.text
+    assert [c[1] for c in fake_lidarr.calls if c[0] == "grab_release"] == [("a", 3)]
+
+
 async def test_retry_says_so_when_the_stalled_release_is_the_only_one(
     test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
 ):

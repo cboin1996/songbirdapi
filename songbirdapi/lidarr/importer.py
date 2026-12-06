@@ -169,13 +169,17 @@ async def import_download(cfg: LidarrConfig, payload: dict) -> None:
 
 
 async def import_from_lidarr(
-    cfg: LidarrConfig, client: LidarrClient, request_id: str
+    cfg: LidarrConfig,
+    client: LidarrClient,
+    request_id: str,
+    keep_status: bool = False,
 ) -> bool:
     """Import whatever Lidarr has on disk for the request's album.
 
     For albums Lidarr already had, imports Lidarr did without telling us
     (manual import, a lost webhook) and interrupted imports. False when
-    Lidarr has no files for it.
+    Lidarr has no files for it. ``keep_status``: bring in the tracks Lidarr
+    has while a search for the rest goes on (a partial album).
     """
     async with database.session_scope() as db:
         req = await db.get(LidarrRequest, request_id)
@@ -186,7 +190,7 @@ async def import_from_lidarr(
     files = [f.get("path") for f in found if isinstance(f, dict) and f.get("path")]
     if not files:
         return False
-    await run_import(cfg, request_id, files, title, artist, None)
+    await run_import(cfg, request_id, files, title, artist, None, keep_status)
     return True
 
 
@@ -197,6 +201,7 @@ async def run_import(
     title: str,
     artist_name: str,
     download_id=None,
+    keep_status: bool = False,
 ) -> None:
     lock = _locks.setdefault(request_id, asyncio.Lock())
     _lock_users[request_id] = _lock_users.get(request_id, 0) + 1
@@ -204,12 +209,25 @@ async def run_import(
         async with lock:
             try:
                 await _import_locked(
-                    cfg, request_id, files, title, artist_name, download_id
+                    cfg,
+                    request_id,
+                    files,
+                    title,
+                    artist_name,
+                    download_id,
+                    keep_status,
                 )
             except Exception:
                 logger.exception("lidarr import failed for request %s", request_id)
                 async with service.locked(request_id) as (db, req):
-                    if req is not None:
+                    if req is not None and keep_status:
+                        service.add_event(
+                            db,
+                            req,
+                            "import_error",
+                            "the tracks Lidarr already had couldn't be imported yet",
+                        )
+                    elif req is not None:
                         service.fail(
                             db,
                             req,
@@ -240,6 +258,7 @@ async def _import_locked(
     title: str,
     artist_name: str,
     download_id,
+    keep_status: bool = False,
 ) -> None:
     from ..routers.imports import _import_semaphore, import_file
 
@@ -256,20 +275,22 @@ async def _import_locked(
             )
             user_id = user.id if user else None
         if not user_id:
-            service.fail(
-                db,
-                req,
-                "import_failed",
-                "no Songbird user to import as (set lidarr_import_user)",
-            )
+            if not keep_status:
+                service.fail(
+                    db,
+                    req,
+                    "import_failed",
+                    "no Songbird user to import as (set lidarr_import_user)",
+                )
             return
         outcomes: dict = dict((req.detail or {}).get("files") or {})
         album_id = req.album_id
-        req.status, req.reason = "importing", None
-        if download_id:
-            req.download_id = str(download_id).lower()
-        service.set_detail(req, problem=None, stalled=False)
-        service.add_event(db, req, "import_started", "importing into Songbird")
+        if not keep_status:
+            req.status, req.reason = "importing", None
+            if download_id:
+                req.download_id = str(download_id).lower()
+            service.set_detail(req, problem=None, stalled=False)
+            service.add_event(db, req, "import_started", "importing into Songbird")
 
     todo = [
         p
@@ -364,6 +385,17 @@ async def _import_locked(
         req.tracks_private = total["private"]
         req.album_id = new_album or album_id or existing_album
         service.set_detail(req, files=outcomes)
+        have = total["imported"] + total["existing"]
+        if keep_status:
+            # a search for the rest is under way; status is the search's
+            service.add_event(
+                db,
+                req,
+                "imported",
+                f"{have} tracks Lidarr already had are in Songbird; "
+                "searching for the rest",
+            )
+            return
         if total["imported"] == 0 and total["existing"] == 0:
             service.fail(
                 db,
@@ -373,7 +405,6 @@ async def _import_locked(
             )
             return
         req.status, req.reason = "imported", None
-        have = total["imported"] + total["existing"]
         partial = (
             {"have": have, "of": req.tracks_total} if have < req.tracks_total else None
         )
@@ -389,8 +420,8 @@ async def _import_locked(
             parts = ["nothing new to import"]
         if partial:
             parts.append(
-                f"album incomplete: {have} of {req.tracks_total} tracks; "
-                "ask an admin to search for the rest"
+                f"album incomplete: Lidarr has {have} of {req.tracks_total} "
+                "tracks; retry to search for the rest"
             )
         service.set_detail(req, problem=None, stalled=False, progress=100)
         service.add_event(db, req, "imported", ", ".join(parts))

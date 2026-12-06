@@ -271,20 +271,18 @@ async def create_request(
         response.status_code = status.HTTP_200_OK
         return await _out(db, existing, viewer=current_user)
     await db.commit()  # no transaction held across Lidarr calls
-    has_files = False
+    has_files = complete = False
     try:
         item = await client.lookup_mbid(mbid)
         if item is None:
             raise HTTPException(status_code=404, detail="album not found")
         if item.get("id"):
             lidarr_id = item["id"]
-            album = await client.album(lidarr_id)
-            has_files = ((album or {}).get("statistics") or {}).get(
-                "trackFileCount"
-            ) or 0
-            # Already on disk: import those files. Never monitor or search,
-            # which could make Lidarr replace the owner's files with an upgrade.
-            if not has_files:
+            has_files, complete = _on_disk(await client.album(lidarr_id))
+            # Whole album on disk: just import it. Otherwise search; Lidarr
+            # fills in the missing tracks (and may upgrade the ones it has,
+            # in its own library; Songbird's copies are never touched).
+            if not complete:
                 await client.monitor([lidarr_id])
         else:
             added = await client.add_album(
@@ -317,7 +315,7 @@ async def create_request(
         year=_year(item),
         cover_url=_cover(item),
         tracks_total=_track_count(item) or 0,
-        status="importing" if has_files else "searching",
+        status="importing" if complete else "searching",
         detail={},
     )
     db.add(req)
@@ -333,13 +331,22 @@ async def create_request(
         response.status_code = status.HTTP_200_OK
         return await _out(db, raced, viewer=current_user)
     service.add_event(db, req, "requested", "requested", {"by": current_user.username})
-    if has_files:
+    if complete:
         service.add_event(
             db, req, "in_lidarr", "Lidarr already has this album; importing its files"
         )
         await db.commit()
         background.add_task(_import_from_lidarr, cfg, client, req.id)
     else:
+        if has_files:
+            service.add_event(
+                db,
+                req,
+                "in_lidarr",
+                "Lidarr has part of this album; importing those tracks and "
+                "searching for the rest",
+            )
+            background.add_task(importer.import_from_lidarr, cfg, client, req.id, True)
         await db.commit()
         try:
             command = await client.album_search([lidarr_id])
@@ -414,6 +421,14 @@ async def get_request(
     return await _out(db, req, with_events=True, viewer=current_user)
 
 
+def _on_disk(album: dict | None) -> tuple[bool, bool]:
+    """(Lidarr has some of the album's files, has all of them)."""
+    stats = (album or {}).get("statistics") or {}
+    files = stats.get("trackFileCount") or 0
+    tracks = stats.get("trackCount") or 0
+    return files > 0, files > 0 and files >= tracks
+
+
 def _owns(req: LidarrRequest, user: User) -> bool:
     return req.user_id == user.id or user.role == Role.admin
 
@@ -455,7 +470,8 @@ async def retry_request(
         raise HTTPException(
             status_code=403, detail="only the requester or an admin can retry"
         )
-    if req.status == "imported" or (
+    partial = bool((req.detail or {}).get("partial"))
+    if (req.status == "imported" and not partial) or (
         req.status == "importing" and not _stuck_import(req)
     ):
         raise HTTPException(status_code=409, detail="already downloaded")
@@ -466,8 +482,10 @@ async def retry_request(
             status_code=429, detail="searched recently, try again later"
         )
     try:
-        album = await client.album(album_id)
-        if ((album or {}).get("statistics") or {}).get("trackFileCount"):
+        has_files, complete = _on_disk(await client.album(album_id))
+        if has_files and (
+            complete or req.reason == "import_failed" or req.status == "importing"
+        ):
             # Lidarr has the files (an import that failed or never finished)
             async with service.locked(req.id) as (ldb, locked_req):
                 locked_req.status, locked_req.reason = "importing", None

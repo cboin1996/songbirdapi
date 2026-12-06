@@ -74,6 +74,7 @@ class FakeLidarr:
         self.unavailable = False
         self.broken = set()  # album ids Lidarr answers 404 for
         self.files_by_album = {}  # album id -> [lidarr paths] already on disk
+        self.tracks_by_album = {}  # album id -> track count (default: all on disk)
         self.releases_by_album = {}
         self.queue_records = []
         self.history_records = []
@@ -133,7 +134,11 @@ class FakeLidarr:
     async def album(self, album_id):
         self._call("album", album_id)
         files = self.files_by_album.get(album_id, [])
-        return {"id": album_id, "statistics": {"trackFileCount": len(files)}}
+        tracks = self.tracks_by_album.get(album_id, len(files))
+        return {
+            "id": album_id,
+            "statistics": {"trackFileCount": len(files), "trackCount": tracks},
+        }
 
     async def trackfiles(self, album_id):
         self._call("trackfiles", album_id)
@@ -1222,25 +1227,123 @@ async def test_request_for_album_lidarr_has_imports_its_files_without_searching(
     fake_lidarr.items[album_mbid] = lookup_item(
         album_mbid, title, artist, in_lidarr_id=lidarr_id
     )
-    make_audio(
-        music_dir / artist / "01.mp3", ".mp3", f"o {tag}", artist, title, genre="Pop"
-    )
-    fake_lidarr.files_by_album[lidarr_id] = [f"/music/{artist}/01.mp3"]
+    paths = []
+    for n in (1, 2, 3):
+        make_audio(
+            music_dir / artist / f"0{n}.mp3",
+            ".mp3",
+            f"o{n} {tag}",
+            artist,
+            title,
+            genre="Pop",
+            track=n,
+        )
+        paths.append(f"/music/{artist}/0{n}.mp3")
+    fake_lidarr.files_by_album[lidarr_id] = paths
     cookies = await login(test_client, regular_user)
     resp = await test_client.post(
         LIDARR_REQUESTS, json={"foreign_album_id": album_mbid}, cookies=cookies
     )
     assert resp.status_code == 201
     assert resp.json()["status"] == "importing"
-    # never monitor or search an album on disk: Lidarr could replace its files
+    # the whole album is on disk: nothing to search for
     assert "monitor" not in fake_lidarr.names()
     assert "album_search" not in fake_lidarr.names()
     req = await get_request(resp.json()["id"])
     assert req.status == "imported"
+    assert req.tracks_imported == 3
+    assert not req.detail.get("partial")
+    assert all((music_dir / artist / f"0{n}.mp3").exists() for n in (1, 2, 3))
+
+
+async def test_partial_album_in_lidarr_imports_what_it_has_and_searches_the_rest(
+    test_client, regular_user, fake_lidarr, lidarr_on, music_dir
+):
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Half {tag}", f"Album {tag}"
+    lidarr_id = random.randint(10**6, 10**9)
+    album_mbid = mbid()
+    fake_lidarr.items[album_mbid] = lookup_item(
+        album_mbid, title, artist, in_lidarr_id=lidarr_id
+    )
+    make_audio(
+        music_dir / artist / "01.mp3", ".mp3", f"h1 {tag}", artist, title, genre="Pop"
+    )
+    fake_lidarr.files_by_album[lidarr_id] = [f"/music/{artist}/01.mp3"]
+    fake_lidarr.tracks_by_album[lidarr_id] = 3
+    cookies = await login(test_client, regular_user)
+    resp = await test_client.post(
+        LIDARR_REQUESTS, json={"foreign_album_id": album_mbid}, cookies=cookies
+    )
+    assert resp.status_code == 201
+    assert resp.json()["status"] == "searching"
+    assert ("monitor", ([lidarr_id],)) in fake_lidarr.calls
+    assert ("album_search", ([lidarr_id],)) in fake_lidarr.calls
+    req = await get_request(resp.json()["id"])
+    assert req.status == "searching"  # the track it had is in, the search goes on
     assert req.tracks_imported == 1
-    assert (music_dir / artist / "01.mp3").exists()
-    # Lidarr had 1 of the album's 3 tracks: say so, since nothing searches
+    # the rest arrives: the Download webhook carries the new files only
+    for n in (2, 3):
+        make_audio(
+            music_dir / artist / f"0{n}.mp3",
+            ".mp3",
+            f"h{n} {tag}",
+            artist,
+            title,
+            genre="Pop",
+            track=n,
+        )
+    resp = await test_client.post(
+        LIDARR_WEBHOOK,
+        json=download_event(
+            lidarr_id,
+            album_mbid,
+            title,
+            artist,
+            [f"/music/{artist}/0{n}.mp3" for n in (2, 3)],
+        ),
+        headers=HOOK,
+    )
+    assert resp.status_code == 202
+    req = await get_request(req.id)
+    assert req.status == "imported"
+    assert req.tracks_imported == 3
+    assert not req.detail.get("partial")
+
+
+async def test_still_partial_album_can_be_retried(
+    test_client, regular_user, fake_lidarr, lidarr_on, music_dir
+):
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Short {tag}", f"Album {tag}"
+    body, album_mbid, cookies = await create_request(
+        test_client, regular_user, fake_lidarr, title, artist
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    make_audio(
+        music_dir / artist / "01.mp3", ".mp3", f"s1 {tag}", artist, title, genre="Pop"
+    )
+    # the torrent was the short edition: 1 of the 3 tracks
+    await test_client.post(
+        LIDARR_WEBHOOK,
+        json=download_event(
+            lidarr_id, album_mbid, title, artist, [f"/music/{artist}/01.mp3"]
+        ),
+        headers=HOOK,
+    )
+    req = await get_request(body["id"])
+    assert req.status == "imported"
     assert req.detail["partial"] == {"have": 1, "of": 3}
+    fake_lidarr.files_by_album[lidarr_id] = [f"/music/{artist}/01.mp3"]
+    fake_lidarr.tracks_by_album[lidarr_id] = 3
+    await set_state(body["id"], last_search_at=ago(hours=1))
+    before = fake_lidarr.names().count("album_search")
+    resp = await test_client.post(
+        lidarr_request_retry_path(body["id"]), cookies=cookies
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "searching"
+    assert fake_lidarr.names().count("album_search") == before + 1
 
 
 async def test_check_only_for_owner_and_not_while_downloading(

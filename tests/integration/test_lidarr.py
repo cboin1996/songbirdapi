@@ -642,6 +642,45 @@ async def test_download_imports_tracks_and_keeps_sources(
         assert s.owner_id is None  # shared original
 
 
+async def test_import_counts_the_release_lidarr_picked_not_the_one_looked_up(
+    test_client, regular_user, fake_lidarr, lidarr_on, music_dir
+):
+    # seen live: lookup's monitored release was "Thriller 40" (34 tracks);
+    # the download was the 9-track album, and Lidarr switched to that release
+    # on import. Songbird said "9 of 34, incomplete".
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Switch {tag}", f"Album {tag}"
+    album_mbid = mbid()
+    item = lookup_item(album_mbid, title, artist)
+    item["releases"] = [{"trackCount": 34, "monitored": True}]
+    fake_lidarr.items[album_mbid] = item
+    cookies = await login(test_client, regular_user)
+    resp = await test_client.post(
+        LIDARR_REQUESTS, json={"foreign_album_id": album_mbid}, cookies=cookies
+    )
+    assert resp.json()["tracks_total"] == 34
+    request_id = resp.json()["id"]
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    base = music_dir / artist / title
+    files = [
+        make_audio(base / f"0{n}.mp3", ".mp3", f"t{n} {tag}", artist, title, track=n)
+        for n in (1, 2)
+    ]
+    paths = [f"/music/{artist}/{title}/{f.name}" for f in files]
+    fake_lidarr.files_by_album[lidarr_id] = paths  # Lidarr: 2 of 2
+    resp = await test_client.post(
+        LIDARR_WEBHOOK,
+        json=download_event(lidarr_id, album_mbid, title, artist, paths),
+        headers=HOOK,
+    )
+    assert resp.status_code == 202
+    req = await get_request(request_id)
+    assert req.status == "imported"
+    assert req.tracks_total == 2
+    assert not req.detail.get("partial")
+    assert "incomplete" not in (req.detail.get("problem") or "")
+
+
 async def test_same_webhook_twice_is_idempotent(
     test_client, regular_user, fake_lidarr, lidarr_on, music_dir
 ):

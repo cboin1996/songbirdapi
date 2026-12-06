@@ -625,6 +625,7 @@ async def webhook(
     background: BackgroundTasks,
     x_songbird_token: str = Header(""),
     cfg: LidarrConfig = Depends(get_lidarr_config),
+    client: LidarrClient = Depends(get_lidarr_client),
     db: AsyncSession = Depends(get_db),
 ):
     if not cfg.webhook_secret or not hmac.compare_digest(
@@ -646,7 +647,7 @@ async def webhook(
         await _on_grab(db, payload)
         return Response(status_code=202)
     if event == "Download":
-        background.add_task(importer.import_download, cfg, payload)
+        background.add_task(importer.import_download, cfg, payload, client)
         return Response(status_code=202)
     if event in ("DownloadFailure", "ImportFailure"):
         download_id = str(payload.get("downloadId") or "").lower()

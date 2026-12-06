@@ -25,7 +25,7 @@ from .. import albums, crud, database, itunes_lookup
 from ..dependencies import load_settings
 from ..models import EditJobStatus, ImportJob, LidarrRequest, Song
 from . import service
-from .client import LidarrClient
+from .client import LidarrClient, LidarrError
 from .config import LidarrConfig
 
 logger = logging.getLogger(__name__)
@@ -124,7 +124,27 @@ def _read_tags(path: str, ext: str) -> dict:
         return {}
 
 
-async def import_download(cfg: LidarrConfig, payload: dict) -> None:
+async def _track_count(client: LidarrClient | None, album_id: int | None) -> int | None:
+    """Tracks in the release Lidarr now monitors for the album, if it says.
+
+    Lidarr can switch releases on import (the lookup's "Thriller 40", 34
+    tracks; the download, the 9-track album), so the count at request time
+    can be wrong.
+    """
+    if client is None or not album_id:
+        return None
+    try:
+        album = await client.album(album_id)
+    except LidarrError as exc:
+        logger.info("lidarr: no track count for album %s: %s", album_id, exc)
+        return None
+    count = ((album or {}).get("statistics") or {}).get("trackCount")
+    return count if isinstance(count, int) and count > 0 else None
+
+
+async def import_download(
+    cfg: LidarrConfig, payload: dict, client: LidarrClient | None = None
+) -> None:
     """Webhook ``Download``: import the files Lidarr just put in its library."""
     album = payload.get("album") or {}
     artist = payload.get("artist") or {}
@@ -164,7 +184,13 @@ async def import_download(cfg: LidarrConfig, payload: dict) -> None:
         f.get("path") for f in payload.get("trackFiles") or [] if isinstance(f, dict)
     ]
     await run_import(
-        cfg, request_id, files, title, artist_name, payload.get("downloadId")
+        cfg,
+        request_id,
+        files,
+        title,
+        artist_name,
+        payload.get("downloadId"),
+        track_count=await _track_count(client, lidarr_album_id),
     )
 
 
@@ -190,7 +216,16 @@ async def import_from_lidarr(
     files = [f.get("path") for f in found if isinstance(f, dict) and f.get("path")]
     if not files:
         return False
-    await run_import(cfg, request_id, files, title, artist, None, keep_status)
+    await run_import(
+        cfg,
+        request_id,
+        files,
+        title,
+        artist,
+        None,
+        keep_status,
+        track_count=await _track_count(client, album_id),
+    )
     return True
 
 
@@ -202,6 +237,7 @@ async def run_import(
     artist_name: str,
     download_id=None,
     keep_status: bool = False,
+    track_count: int | None = None,
 ) -> None:
     lock = _locks.setdefault(request_id, asyncio.Lock())
     _lock_users[request_id] = _lock_users.get(request_id, 0) + 1
@@ -216,6 +252,7 @@ async def run_import(
                     artist_name,
                     download_id,
                     keep_status,
+                    track_count,
                 )
             except Exception:
                 logger.exception("lidarr import failed for request %s", request_id)
@@ -259,6 +296,7 @@ async def _import_locked(
     artist_name: str,
     download_id,
     keep_status: bool = False,
+    track_count: int | None = None,
 ) -> None:
     from ..routers.imports import _import_semaphore, import_file
 
@@ -379,7 +417,9 @@ async def _import_locked(
         if req is None:
             return
         total = _counts(outcomes)
-        req.tracks_total = max(req.tracks_total or 0, total["audio"])
+        # Lidarr's count for the release it now has wins over the lookup's
+        base = track_count if track_count else (req.tracks_total or 0)
+        req.tracks_total = max(base, total["audio"])
         req.tracks_imported = total["imported"]
         req.tracks_existing = total["existing"]
         req.tracks_private = total["private"]

@@ -7,9 +7,11 @@ because the integration database is shared across the session.
 
 import asyncio
 import os
+import random
 import shutil
 import subprocess
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -75,7 +77,8 @@ class FakeLidarr:
         self.history_records = []
         self.command_state = {}
         self.calls = []
-        self._next_album = 100
+        # the database is shared across tests and runs: unique ids per fake
+        self._next_album = random.randint(10**6, 10**9)
         self._next_cmd = 500
 
     def _call(self, name, *args):
@@ -208,7 +211,7 @@ def no_itunes(monkeypatch):
     monkeypatch.setattr(itunes_lookup, "album_search", none)
 
 
-def make_audio(path, ext, title, artist, album, genre=None, track=1):
+def make_audio(path, ext, title, artist, album, genre=None, track=1, art=True):
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg not installed")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -227,22 +230,23 @@ def make_audio(path, ext, title, artist, album, genre=None, track=1):
     if genre:
         meta += ["-metadata", f"genre={genre}"]
     codec = ["-c:a", "libmp3lame"] if ext == ".mp3" else ["-c:a", "aac"]
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "anullsrc=r=44100:cl=mono",
-            "-t",
+    inputs = ["-f", "lavfi", "-t", "1", "-i", "anullsrc=r=44100:cl=mono"]
+    if art:  # embedded cover, so a fully tagged track is publish-eligible
+        inputs += ["-f", "lavfi", "-i", "color=c=red:s=64x64:d=1"]
+        codec += [
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-frames:v",
             "1",
-            *meta,
-            *codec,
-            str(path),
-        ],
+            "-c:v",
+            "mjpeg",
+            "-disposition:v",
+            "attached_pic",
+        ]
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y", *inputs, *meta, *codec, str(path)],
         check=True,
     )
     return path
@@ -260,13 +264,22 @@ def download_event(album_id, album_mbid, title, artist, files, download_id="ABCD
     }
 
 
-async def get_request(request_id) -> LidarrRequest:
+@asynccontextmanager
+async def read_db():
+    """session_scope that detaches loaded rows, so asserts can run after it closes."""
     async with database.session_scope() as db:
-        return (
+        yield db
+        db.expunge_all()
+
+
+async def get_request(request_id) -> LidarrRequest:
+    async with read_db() as db:
+        req = (
             await db.execute(
                 select(LidarrRequest).where(LidarrRequest.id == request_id)
             )
         ).scalar_one()
+        return req
 
 
 async def create_request(test_client, user, fake_lidarr, title, artist):
@@ -531,7 +544,7 @@ async def test_download_imports_tracks_and_keeps_sources(
     for f in files:
         assert f.exists()
     assert (base / "04.flac").exists() and outside.exists()
-    async with database.session_scope() as db:
+    async with read_db() as db:
         songs = (
             (await db.execute(select(Song).where(Song.album_id == req.album_id)))
             .scalars()
@@ -560,7 +573,7 @@ async def test_same_webhook_twice_is_idempotent(
     )
     await test_client.post(LIDARR_WEBHOOK, json=event, headers=HOOK)
     await test_client.post(LIDARR_WEBHOOK, json=event, headers=HOOK)
-    async with database.session_scope() as db:
+    async with read_db() as db:
         n = len(
             (
                 await db.execute(
@@ -588,7 +601,7 @@ async def test_existing_song_is_kept_and_counted(
         "artistName": artist,
         "collectionName": "youtube rip",
     }
-    async with database.session_scope() as db:
+    async with read_db() as db:
         await crud.insert_song(
             db,
             Song(
@@ -631,7 +644,7 @@ async def test_existing_song_is_kept_and_counted(
     req = await get_request(body["id"])
     assert req.tracks_existing == 1
     assert req.tracks_imported == 1
-    async with database.session_scope() as db:
+    async with read_db() as db:
         kept = (
             await db.execute(select(Song).where(Song.uuid == existing_uuid))
         ).scalar_one()
@@ -733,7 +746,7 @@ async def test_itunes_fills_missing_tags_only(
         json=download_event(lidarr_id, album_mbid, title, artist, paths),
         headers=HOOK,
     )
-    async with database.session_scope() as db:
+    async with read_db() as db:
         songs = {
             s.properties["trackName"]: s
             for s in (
@@ -794,7 +807,7 @@ async def test_album_without_request_imports_under_import_user(
         headers=HOOK,
     )
     assert resp.status_code == 202
-    async with database.session_scope() as db:
+    async with read_db() as db:
         req = (
             await db.execute(
                 select(LidarrRequest).where(
@@ -845,7 +858,7 @@ async def test_download_failure_webhook_fails_request(
     body, album_mbid, _ = await create_request(
         test_client, regular_user, fake_lidarr, f"O {tag}", f"P {tag}"
     )
-    async with database.session_scope() as db:
+    async with read_db() as db:
         req = (
             await db.execute(
                 select(LidarrRequest).where(LidarrRequest.id == body["id"])
@@ -893,7 +906,7 @@ async def test_retry_searches_again_and_is_rate_limited(
     body, album_mbid, cookies = await create_request(
         test_client, regular_user, fake_lidarr, f"S {tag}", f"T {tag}"
     )
-    async with database.session_scope() as db:
+    async with read_db() as db:
         req = (
             await db.execute(
                 select(LidarrRequest).where(LidarrRequest.id == body["id"])
@@ -946,7 +959,8 @@ async def test_poller_explains_nothing_grabbed(
     assert req.detail["rejections"][0]["reason"] in ("too few seeders", "wrong album")
     # the automatic check runs once, not every tick
     await poller.tick(cfg, fake_lidarr, fake_tx)
-    assert fake_lidarr.names().count("releases") == 1
+    # (other tests' open requests share the fake, so count this album only)
+    assert fake_lidarr.calls.count(("releases", (lidarr_id,))) == 1
 
 
 async def test_poller_tracks_download_progress(
@@ -957,7 +971,7 @@ async def test_poller_tracks_download_progress(
         test_client, regular_user, fake_lidarr, f"W {tag}", f"X {tag}"
     )
     lidarr_id = fake_lidarr.items[album_mbid]["id"]
-    async with database.session_scope() as db:
+    async with read_db() as db:
         req = (
             await db.execute(
                 select(LidarrRequest).where(LidarrRequest.id == body["id"])
@@ -996,7 +1010,7 @@ async def test_poller_tracks_download_progress(
     assert req.detail["progress"] == 60
     assert req.detail["peers"] == 5
     assert req.detail["seeders"] == 9
-    async with database.session_scope() as db:
+    async with read_db() as db:
         kinds = [
             e.kind
             for e in (

@@ -258,9 +258,29 @@ class LidarrClient:
 
     async def grab_release(self, guid: str, indexer_id: int) -> None:
         """Grab one release from the last live search (Lidarr caches it 30 min)."""
+        # Lidarr fetches the .torrent through the indexer, which can be slow
         await self._request(
-            "POST", "/release", json={"guid": guid, "indexerId": indexer_id}
+            "POST",
+            "/release",
+            json={"guid": guid, "indexerId": indexer_id},
+            timeout=RELEASE_TIMEOUT,
         )
+
+    async def search_keeps_files(self, album: dict) -> bool:
+        """Whether searching this album can't make Lidarr replace files it has.
+
+        Lidarr replaces a track file when it grabs a better quality (profile
+        upgrades on) or a PROPER/REPACK (media management "Propers and
+        Repacks" not "Do not upgrade"). Unknown counts as "would replace".
+        """
+        profile_id = (album.get("artist") or {}).get("qualityProfileId")
+        if not profile_id:
+            return False
+        profile = await self._request("GET", f"/qualityprofile/{profile_id}") or {}
+        if profile.get("upgradeAllowed") is not False:
+            return False
+        media = await self._request("GET", "/config/mediamanagement") or {}
+        return media.get("downloadPropersAndRepacks") in ("doNotUpgrade", "doNotPrefer")
 
     async def releases(self, album_id: int) -> list[dict]:
         """Live search of every indexer for this album, with rejection reasons."""

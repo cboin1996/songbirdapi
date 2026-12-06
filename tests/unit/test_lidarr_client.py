@@ -296,3 +296,42 @@ def test_album_term_turns_an_album_id_or_link_into_a_lookup_by_id(q):
 )
 def test_album_term_leaves_words_alone(q):
     assert album_term(q) == q.strip()
+
+
+# --- would a search replace files Lidarr already has? ----------------------
+
+ALBUM = {"id": 3, "artist": {"id": 9, "qualityProfileId": 4}}
+
+
+@pytest.mark.parametrize(
+    "upgrades, propers, keeps",
+    [
+        (False, "doNotUpgrade", True),
+        (True, "doNotUpgrade", False),  # a better quality replaces the file
+        (False, "preferAndUpgrade", False),  # a PROPER replaces the file
+        (False, "doNotPrefer", True),
+    ],
+)
+async def test_search_keeps_files_only_without_upgrades(upgrades, propers, keeps):
+    client, session = lidarr(
+        FakeResp(200, {"id": 4, "upgradeAllowed": upgrades}),
+        FakeResp(200, {"downloadPropersAndRepacks": propers}),
+    )
+    assert await client.search_keeps_files(ALBUM) is keeps
+    assert session.calls[0][1].endswith("/qualityprofile/4")
+
+
+async def test_search_keeps_files_is_false_when_it_cannot_tell():
+    client, _ = lidarr(FakeResp(200, {}))
+    assert await client.search_keeps_files({"id": 3, "artist": {}}) is False
+    client, _ = lidarr(FakeResp(200, {"id": 4}), FakeResp(200, {}))
+    assert await client.search_keeps_files(ALBUM) is False
+
+
+async def test_grab_release_allows_a_slow_indexer():
+    client, session = lidarr(FakeResp(200, {}))
+    await client.grab_release("g", 5)
+    method, url, kw = session.calls[0]
+    assert (method, url) == ("POST", "http://lidarr:8686/api/v1/release")
+    assert kw["json"] == {"guid": "g", "indexerId": 5}
+    assert kw["timeout"][1] >= 60

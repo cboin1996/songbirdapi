@@ -32,6 +32,7 @@ INTERNAL = (
     "check_errors",
     "artist_added",
     "dropped_releases",
+    "picking_since",
 )
 
 
@@ -169,9 +170,23 @@ def drop(req: LidarrRequest, download_id: str) -> None:
         ids.append(download_id)
     releases = list((req.detail or {}).get("dropped_releases") or [])
     rel = (req.detail or {}).get("release") or {}
-    if rel.get("title"):
-        releases.append({"title": rel["title"], "indexer": rel.get("indexer")})
+    entry = {"title": rel.get("title"), "indexer": rel.get("indexer")}
+    if entry["title"] and entry not in releases:
+        releases.append(entry)
     set_detail(req, dropped=ids[-20:], dropped_releases=releases[-20:])
+
+
+def undrop(req: LidarrRequest, download_id: str) -> None:
+    """Take back a drop whose removal from Lidarr failed: it's still live."""
+    rel = (req.detail or {}).get("release") or {}
+    entry = {"title": rel.get("title"), "indexer": rel.get("indexer")}
+    set_detail(
+        req,
+        dropped=[d for d in dropped(req) if d != download_id],
+        dropped_releases=[
+            r for r in (req.detail or {}).get("dropped_releases") or [] if r != entry
+        ],
+    )
 
 
 def is_dropped_release(req: LidarrRequest, release: dict) -> bool:
@@ -192,7 +207,15 @@ def searched(db: AsyncSession, req: LidarrRequest, command: dict | None) -> None
     keep = {
         k: v
         for k, v in (req.detail or {}).items()
-        if k in ("release", "dropped", "dropped_releases", "files", "artist_added")
+        if k
+        in (
+            "release",
+            "dropped",
+            "dropped_releases",
+            "files",
+            "artist_added",
+            "search_blocked",
+        )
     }
     req.detail = {
         **keep,

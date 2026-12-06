@@ -293,10 +293,18 @@ async def create_request(
             raise HTTPException(status_code=404, detail="album not found")
         if item.get("id"):
             lidarr_id = item["id"]
-            has_files, complete = _on_disk(await client.album(lidarr_id))
-            # Whole album on disk: just import it. Otherwise search; Lidarr
-            # fills in the missing tracks (and may upgrade the ones it has,
-            # in its own library; Songbird's copies are never touched).
+            album = await client.album(lidarr_id)
+            has_files, complete = _on_disk(album)
+            # Whole album on disk: just import it. Part of it: search for the
+            # rest only if that can't replace the tracks Lidarr has; else
+            # import what's there. No files: search.
+            if (
+                has_files
+                and not complete
+                and not await client.search_keeps_files(album)
+            ):
+                detail["search_blocked"] = UPGRADES
+                complete = True  # import what's there, search nothing
             if not complete:
                 await client.monitor([lidarr_id])
         else:
@@ -311,7 +319,12 @@ async def create_request(
                 raise HTTPException(
                     status_code=502, detail="lidarr did not add the album"
                 )
-            if (added or {}).get("artistId"):
+            # Only an artist this request brought into Lidarr: one already
+            # there may be unmonitored on purpose.
+            new_artist = not item.get("artistId") and not (
+                item.get("artist") or {}
+            ).get("id")
+            if new_artist and (added or {}).get("artistId"):
                 await client.monitor_artist(added["artistId"])
                 # Lidarr's refresh of a new artist can unmonitor it again; the
                 # poller re-checks while the request is open.
@@ -351,7 +364,15 @@ async def create_request(
     service.add_event(db, req, "requested", "requested", {"by": current_user.username})
     if complete:
         service.add_event(
-            db, req, "in_lidarr", "Lidarr already has this album; importing its files"
+            db,
+            req,
+            "in_lidarr",
+            (
+                "Lidarr has part of this album; importing those tracks only: "
+                + UPGRADES
+                if detail.get("search_blocked")
+                else "Lidarr already has this album; importing its files"
+            ),
         )
         await db.commit()
         background.add_task(_import_from_lidarr, cfg, client, req.id)
@@ -440,11 +461,23 @@ async def get_request(
 
 
 def _on_disk(album: dict | None) -> tuple[bool, bool]:
-    """(Lidarr has some of the album's files, has all of them)."""
+    """(Lidarr has some of the album's files, has all of them).
+
+    ``totalTrackCount`` is the monitored release's; ``trackCount`` counts only
+    monitored tracks or ones with a file, so for an unmonitored album it
+    equals the file count.
+    """
     stats = (album or {}).get("statistics") or {}
     files = stats.get("trackFileCount") or 0
-    tracks = stats.get("trackCount") or 0
+    tracks = stats.get("totalTrackCount") or stats.get("trackCount") or 0
     return files > 0, files > 0 and files >= tracks
+
+
+UPGRADES = (
+    "searching could make Lidarr replace the tracks it has (its quality "
+    "profile allows upgrades, or it upgrades to PROPERs); an admin can turn "
+    "those off in Lidarr to search for the rest"
+)
 
 
 def _owns(req: LidarrRequest, user: User) -> bool:
@@ -500,7 +533,8 @@ async def retry_request(
             status_code=429, detail="searched recently, try again later"
         )
     try:
-        has_files, complete = _on_disk(await client.album(album_id))
+        album = await client.album(album_id)
+        has_files, complete = _on_disk(album)
         if has_files and (
             complete or req.reason == "import_failed" or req.status == "importing"
         ):
@@ -518,6 +552,9 @@ async def retry_request(
             background.add_task(_import_from_lidarr, cfg, client, req.id)
             await db.refresh(req)
             return await _out(db, req, viewer=current_user)
+        if has_files and not await client.search_keeps_files(album):
+            await _unclaim(db, req.id, "last_search_at", previous)
+            raise HTTPException(status_code=409, detail=UPGRADES)
         dropping = False
         if download_id:
             mine = [
@@ -542,8 +579,13 @@ async def retry_request(
                 # recorded first: removing it makes Lidarr send DownloadFailure
                 async with service.locked(req.id) as (ldb, locked_req):
                     service.drop(locked_req, download_id)
-                for q in mine:
-                    await client.remove_queue(q["id"])
+                try:
+                    for q in mine:
+                        await client.remove_queue(q["id"])
+                except LidarrError:
+                    async with service.locked(req.id) as (ldb, locked_req):
+                        service.undrop(locked_req, download_id)
+                    raise
                 dropping = True
         # After dropping a download, pick the next release ourselves: Lidarr's
         # blocklist can miss a torrent and grab the same dead one again.
@@ -558,8 +600,9 @@ async def retry_request(
         locked_req.download_id = None
         service.searched(ldb, locked_req, command)
         if dropping:
-            # the background pick is this search's check
-            service.set_detail(locked_req, auto_checked=True)
+            # the background pick is this search's check; if it's lost (a
+            # restart), the poller's own check takes over once it's overdue
+            service.set_detail(locked_req, picking_since=service.now().isoformat())
         service.add_event(
             ldb,
             locked_req,

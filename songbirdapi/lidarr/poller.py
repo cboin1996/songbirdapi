@@ -131,6 +131,16 @@ async def _search_one(client: LidarrClient, r: Open) -> None:
                 service.apply_grab(db, req, grab)
         return
 
+    picking = r.detail.get("picking_since")
+    if picking:
+        # a retry's background pick is under way; if it was lost (a restart),
+        # forget it and run the usual check below
+        if service.now() - datetime.fromisoformat(picking) < PICK_OVERDUE:
+            return
+        async with service.locked(r.id, ("searching",)) as (db, req):
+            if req is not None:
+                service.set_detail(req, picking_since=None)
+
     if r.detail.get("auto_checked"):
         started = r.last_search_at
         if started and service.now() - started > GRAB_TIMEOUT:
@@ -200,9 +210,27 @@ async def _downloading(
     reqs: list[Open],
 ) -> None:
     records = await client.queue([r.album for r in reqs])
-    by_album: dict[int, dict] = {}
+    by_download: dict[str, dict] = {}
+    by_album: dict[int, list[dict]] = {}
     for rec in records:
-        by_album.setdefault(rec.get("albumId"), rec)
+        by_download.setdefault((rec.get("downloadId") or "").lower(), rec)
+        by_album.setdefault(rec.get("albumId"), []).append(rec)
+
+    def record_for(r: Open) -> dict | None:
+        # The request's own download. An album can have more than one in
+        # the queue: a dropped torrent Lidarr grabbed again sits beside it.
+        if r.download_id:
+            return by_download.get(r.download_id)
+        gone = set(r.detail.get("dropped") or [])
+        return next(
+            (
+                q
+                for q in by_album.get(r.album, [])
+                if (q.get("downloadId") or "").lower() not in gone
+            ),
+            None,
+        )
+
     torrents: dict[str, dict] = {}
     if tx is not None:
         try:
@@ -211,7 +239,7 @@ async def _downloading(
             logger.info("transmission poll skipped: %s", exc)
     now = service.now()
     for r in reqs:
-        rec = by_album.get(r.album)
+        rec = record_for(r)
         download_id = r.download_id or ((rec or {}).get("downloadId") or "").lower()
         torrent = torrents.get(download_id or "")
         if rec is None:
@@ -231,7 +259,18 @@ async def _downloading(
 async def _gone(cfg: LidarrConfig, client: LidarrClient, r: Open) -> None:
     """The download left Lidarr's queue. Normally the import webhook follows;
     if Lidarr imported without telling us, import its files ourselves."""
-    if await importer.import_from_lidarr(cfg, client, r.id):
+    # Only files the request hasn't brought in yet mean an import happened;
+    # a partial album's old files don't (its new download may not have
+    # reached Lidarr's queue yet).
+    stats = (await client.album(r.album)).get("statistics") or {}
+    settled = sum(
+        1 for v in (r.detail.get("files") or {}).values() if v in importer.SETTLED
+    )
+    if (
+        stats.get("trackFileCount") or 0
+    ) > settled and await importer.import_from_lidarr(
+        cfg, client, r.id, only_from=("downloading",)
+    ):
         return
     async with service.locked(r.id, ("downloading",)) as (db, req):
         if req is None:
@@ -281,6 +320,7 @@ async def run(
 
 
 WELL_SEEDED = 5
+PICK_OVERDUE = timedelta(minutes=10)
 
 
 async def grab_another(client: LidarrClient, request_id: str) -> None:
@@ -300,6 +340,7 @@ async def grab_another(client: LidarrClient, request_id: str) -> None:
     except LidarrError as exc:
         async with service.locked(request_id, ("searching",)) as (db, req):
             if req is not None:
+                service.set_detail(req, picking_since=None, auto_checked=True)
                 service.fail(
                     db, req, "lidarr_error", f"Lidarr couldn't search again: {exc}"
                 )
@@ -308,6 +349,7 @@ async def grab_another(client: LidarrClient, request_id: str) -> None:
     async with service.locked(request_id, ("searching",)) as (db, req):
         if req is None:
             return
+        service.set_detail(req, picking_since=None, auto_checked=True)
         others = [r for r in releases if not service.is_dropped_release(req, r)]
         usable = [
             r

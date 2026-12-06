@@ -138,7 +138,8 @@ async def _track_count(client: LidarrClient | None, album_id: int | None) -> int
     except LidarrError as exc:
         logger.info("lidarr: no track count for album %s: %s", album_id, exc)
         return None
-    count = ((album or {}).get("statistics") or {}).get("trackCount")
+    stats = (album or {}).get("statistics") or {}
+    count = stats.get("totalTrackCount") or stats.get("trackCount")
     return count if isinstance(count, int) and count > 0 else None
 
 
@@ -199,6 +200,7 @@ async def import_from_lidarr(
     client: LidarrClient,
     request_id: str,
     keep_status: bool = False,
+    only_from: tuple[str, ...] | None = None,
 ) -> bool:
     """Import whatever Lidarr has on disk for the request's album.
 
@@ -225,6 +227,7 @@ async def import_from_lidarr(
         None,
         keep_status,
         track_count=await _track_count(client, album_id),
+        only_from=only_from,
     )
     return True
 
@@ -238,6 +241,7 @@ async def run_import(
     download_id=None,
     keep_status: bool = False,
     track_count: int | None = None,
+    only_from: tuple[str, ...] | None = None,
 ) -> None:
     lock = _locks.setdefault(request_id, asyncio.Lock())
     _lock_users[request_id] = _lock_users.get(request_id, 0) + 1
@@ -253,6 +257,7 @@ async def run_import(
                     download_id,
                     keep_status,
                     track_count,
+                    only_from,
                 )
             except Exception:
                 logger.exception("lidarr import failed for request %s", request_id)
@@ -297,6 +302,7 @@ async def _import_locked(
     download_id,
     keep_status: bool = False,
     track_count: int | None = None,
+    only_from: tuple[str, ...] | None = None,
 ) -> None:
     from ..routers.imports import _import_semaphore, import_file
 
@@ -304,6 +310,8 @@ async def _import_locked(
     async with service.locked(request_id) as (db, req):
         if req is None:
             return
+        if only_from and req.status not in only_from:
+            return  # moved on (a retry) since the caller looked
         user_id = req.user_id
         if not user_id:
             user = (
@@ -428,6 +436,8 @@ async def _import_locked(
         have = total["imported"] + total["existing"]
         if keep_status:
             # a search for the rest is under way; status is the search's
+            if have == 0 or req.status not in service.OPEN:
+                return
             service.add_event(
                 db,
                 req,
@@ -459,9 +469,10 @@ async def _import_locked(
         if not todo:
             parts = ["nothing new to import"]
         if partial:
+            blocked = (req.detail or {}).get("search_blocked")
             parts.append(
-                f"album incomplete: Lidarr has {have} of {req.tracks_total} "
-                "tracks; retry to search for the rest"
+                f"album incomplete: Lidarr has {have} of {req.tracks_total} tracks; "
+                + (blocked or "retry to search for the rest")
             )
         service.set_detail(req, problem=None, stalled=False, progress=100)
         service.add_event(db, req, "imported", ", ".join(parts))

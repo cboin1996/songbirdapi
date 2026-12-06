@@ -1239,6 +1239,8 @@ async def test_request_for_album_lidarr_has_imports_its_files_without_searching(
     assert req.status == "imported"
     assert req.tracks_imported == 1
     assert (music_dir / artist / "01.mp3").exists()
+    # Lidarr had 1 of the album's 3 tracks: say so, since nothing searches
+    assert req.detail["partial"] == {"have": 1, "of": 3}
 
 
 async def test_check_only_for_owner_and_not_while_downloading(
@@ -1485,3 +1487,129 @@ async def test_search_is_throttled_per_user(
     ]
     assert codes == [200, 200, 429]
     lidarr_router._searches.clear()
+
+
+async def test_poller_imports_when_queue_is_gone_but_torrent_still_seeds(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg, music_dir
+):
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Seed {tag}", f"Album {tag}"
+    body, album_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, title, artist
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    await set_state(body["id"], status="downloading", download_id=f"seed{tag}")
+    fake_tx.torrents_by_hash[f"seed{tag}"] = {
+        "status": 6,
+        "percentDone": 1.0,
+        "peersConnected": 3,
+        "error": 0,
+        "isStalled": False,
+    }
+    make_audio(
+        music_dir / artist / "01.mp3", ".mp3", f"s {tag}", artist, title, genre="Pop"
+    )
+    fake_lidarr.files_by_album[lidarr_id] = [f"/music/{artist}/01.mp3"]
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    req = await get_request(body["id"])
+    assert req.status == "imported"
+
+
+async def test_missing_files_are_tried_again_on_retry(
+    test_client, regular_user, fake_lidarr, lidarr_on, music_dir
+):
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Mount {tag}", f"Album {tag}"
+    body, album_mbid, cookies = await create_request(
+        test_client, regular_user, fake_lidarr, title, artist
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    path = f"/music/{artist}/01.mp3"
+    # the music mount isn't there yet: the file can't be found
+    resp = await test_client.post(
+        LIDARR_WEBHOOK,
+        json=download_event(lidarr_id, album_mbid, title, artist, [path]),
+        headers=HOOK,
+    )
+    assert resp.status_code == 202
+    req = await get_request(body["id"])
+    assert (req.status, req.reason) == ("failed", "import_failed")
+    # mount fixed; Lidarr has the file; the requester retries
+    make_audio(
+        music_dir / artist / "01.mp3", ".mp3", f"m {tag}", artist, title, genre="Pop"
+    )
+    fake_lidarr.files_by_album[lidarr_id] = [path]
+    await set_state(body["id"], last_search_at=ago(hours=1))
+    resp = await test_client.post(
+        lidarr_request_retry_path(body["id"]), cookies=cookies
+    )
+    assert resp.status_code == 200, resp.text
+    req = await get_request(body["id"])
+    assert req.status == "imported"
+    assert req.tracks_imported == 1
+
+
+async def test_release_check_errors_are_retried_then_reported(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg, monkeypatch
+):
+    tag = uuid.uuid4().hex[:6]
+    body, _, _ = await create_request(
+        test_client, regular_user, fake_lidarr, f"Flaky {tag}", f"O {tag}"
+    )
+    for cmd in fake_lidarr.command_state.values():
+        cmd["status"] = "completed"
+
+    async def refuse(album_id):
+        raise LidarrError("lidarr refused GET /release (500)")
+
+    monkeypatch.setattr(fake_lidarr, "releases", refuse)
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    req = await get_request(body["id"])
+    assert req.status == "searching"
+    assert req.detail["check_errors"] == 1 and not req.detail["auto_checked"]
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    req = await get_request(body["id"])
+    assert req.detail["auto_checked"]
+    assert req.detail["problem"] == "Lidarr couldn't run the release check"
+    # six hours on, the failure doesn't claim releases were found
+    await set_state(body["id"], last_search_at=ago(hours=7))
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    req = await get_request(body["id"])
+    assert (req.status, req.reason) == ("failed", "lidarr_error")
+    assert "couldn't be checked" in req.detail["problem"]
+
+
+async def test_import_lock_is_released_after_imports(
+    test_client, regular_user, fake_lidarr, lidarr_on, music_dir
+):
+    from songbirdapi.lidarr import importer
+
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Lock {tag}", f"Album {tag}"
+    body, album_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, title, artist
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    make_audio(
+        music_dir / artist / "01.mp3", ".mp3", f"l {tag}", artist, title, genre="Pop"
+    )
+    event = download_event(
+        lidarr_id, album_mbid, title, artist, [f"/music/{artist}/01.mp3"]
+    )
+    await asyncio.gather(
+        *(test_client.post(LIDARR_WEBHOOK, json=event, headers=HOOK) for _ in range(3))
+    )
+    assert body["id"] not in importer._locks
+    assert body["id"] not in importer._lock_users
+    async with read_db() as db:
+        n = len(
+            (
+                await db.execute(
+                    select(Song).where(Song.properties["artistName"].astext == artist)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert n == 1

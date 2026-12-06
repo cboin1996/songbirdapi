@@ -29,6 +29,7 @@ INTERNAL = (
     "files",
     "dropped",
     "gone_since",
+    "check_errors",
 )
 
 

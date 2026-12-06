@@ -38,9 +38,12 @@ FILL_FIELDS = (
     "collectionId",
     "trackCount",
 )
-# outcomes that are final for a path; anything else is tried again
-SETTLED = ("shared", "private", "existing", "not_audio", "refused")
+# outcomes that are final for a path; anything else (a failed copy, a file
+# that wasn't there, say while the music mount was missing) is tried again
+SETTLED = ("shared", "private", "existing", "not_audio")
+# one lock per request, with how many imports hold or wait for it
 _locks: dict[str, asyncio.Lock] = {}
+_lock_users: dict[str, int] = {}
 
 
 def resolve_track_path(lidarr_path: str, prefix: str, music_dir: str) -> str | None:
@@ -196,6 +199,7 @@ async def run_import(
     download_id=None,
 ) -> None:
     lock = _locks.setdefault(request_id, asyncio.Lock())
+    _lock_users[request_id] = _lock_users.get(request_id, 0) + 1
     try:
         async with lock:
             try:
@@ -213,7 +217,9 @@ async def run_import(
                             "the import stopped with an error; retry to try again",
                         )
     finally:
-        if not lock.locked() and _locks.get(request_id) is lock:
+        _lock_users[request_id] -= 1
+        if _lock_users[request_id] == 0:  # nobody holds or waits for it
+            _lock_users.pop(request_id, None)
             _locks.pop(request_id, None)
 
 
@@ -367,6 +373,11 @@ async def _import_locked(
             )
             return
         req.status, req.reason = "imported", None
+        have = total["imported"] + total["existing"]
+        partial = (
+            {"have": have, "of": req.tracks_total} if have < req.tracks_total else None
+        )
+        service.set_detail(req, partial=partial)
         parts = [f"{run['shared'] + run['private']} imported"]
         if run["existing"]:
             parts.append(f"{run['existing']} already in Songbird")
@@ -376,5 +387,10 @@ async def _import_locked(
             parts.append(f"{run['failed'] + run['skipped']} skipped")
         if not todo:
             parts = ["nothing new to import"]
+        if partial:
+            parts.append(
+                f"album incomplete: {have} of {req.tracks_total} tracks; "
+                "ask an admin to search for the rest"
+            )
         service.set_detail(req, problem=None, stalled=False, progress=100)
         service.add_event(db, req, "imported", ", ".join(parts))

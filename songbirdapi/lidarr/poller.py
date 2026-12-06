@@ -35,6 +35,8 @@ GRAB_TIMEOUT = timedelta(hours=6)
 GONE_GRACE = timedelta(minutes=10)
 # an import that hasn't finished in this long was interrupted
 IMPORT_STUCK = timedelta(minutes=30)
+# automatic release checks that error before the request just waits
+CHECK_TRIES = 3
 
 
 @dataclass
@@ -116,13 +118,14 @@ async def _search_one(client: LidarrClient, r: Open) -> None:
         if started and service.now() - started > GRAB_TIMEOUT:
             async with service.locked(r.id, ("searching",)) as (db, req):
                 if req is not None:
-                    service.fail(
-                        db,
-                        req,
-                        "lidarr_error",
+                    message = (
                         "usable releases were found but Lidarr grabbed none; "
-                        "check its download client",
+                        "check its download client"
+                        if (req.detail or {}).get("releases_found")
+                        else "nothing was grabbed and the indexers couldn't be "
+                        "checked; use check to try again"
                     )
+                    service.fail(db, req, "lidarr_error", message)
         return
 
     cmd_id = r.detail.get("command_id")
@@ -150,7 +153,23 @@ async def _search_one(client: LidarrClient, r: Open) -> None:
             return
         service.set_detail(req, auto_checked=True)
         req.last_check_at = service.now()
-    releases = await client.releases(r.album)
+    try:
+        releases = await client.releases(r.album)
+    except LidarrError as exc:
+        # try again next tick, a few times, before giving up on saying why
+        async with service.locked(r.id, ("searching",)) as (db, req):
+            if req is not None:
+                errors = (req.detail or {}).get("check_errors", 0) + 1
+                service.set_detail(
+                    req, check_errors=errors, auto_checked=errors >= CHECK_TRIES
+                )
+                if errors >= CHECK_TRIES:
+                    service.set_detail(
+                        req, problem="Lidarr couldn't run the release check"
+                    )
+        if isinstance(exc, LidarrUnavailable):
+            raise
+        return
     async with service.locked(r.id, ("searching",)) as (db, req):
         if req is not None:
             service.apply_check(db, req, releases)
@@ -177,7 +196,9 @@ async def _downloading(
         rec = by_album.get(r.album)
         download_id = r.download_id or ((rec or {}).get("downloadId") or "").lower()
         torrent = torrents.get(download_id or "")
-        if rec is None and torrent is None:
+        if rec is None:
+            # Left Lidarr's queue (the torrent may still be seeding): it was
+            # imported, or removed in Lidarr. The webhook normally follows.
             await _guarded(_gone(cfg, client, r), f"request {r.id}")
             continue
         snap = st.download_snapshot(rec, torrent, r.detail, now, cfg.stall_minutes)
@@ -215,7 +236,7 @@ async def _importing_one(cfg: LidarrConfig, client: LidarrClient, r: Open) -> No
     Settled tracks are skipped, so this only does what's left."""
     if r.updated_at and service.now() - r.updated_at < IMPORT_STUCK:
         return
-    if importer._locks.get(r.id) is not None:
+    if r.id in importer._locks:
         return  # still running in this process
     if not await importer.import_from_lidarr(cfg, client, r.id):
         async with service.locked(r.id, ("importing",)) as (db, req):

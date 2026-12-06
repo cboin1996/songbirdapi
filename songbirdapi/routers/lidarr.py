@@ -269,6 +269,8 @@ async def create_request(
                 raise HTTPException(
                     status_code=502, detail="lidarr did not add the album"
                 )
+            if (added or {}).get("artistId"):
+                await client.monitor_artist(added["artistId"])
     except LidarrUnavailable as exc:
         raise _unavailable(exc)
     except LidarrError as exc:

@@ -218,7 +218,7 @@ The release adds `songs.artwork_updated_at` and `songs.tagged_at`. Both are addi
 Optional. With `LIDARR_URL` empty the routes answer 404 and nothing polls.
 
 1. **Mount Lidarr's music folder read-only** into the API container, e.g. `/srv/music:/music:ro`. Set `LIDARR_MUSIC_DIR` to the mount and `LIDARR_PATH_PREFIX` to the path Lidarr reports for the same folder (both `/music` when the mounts match). Songbird only reads it: tracks are copied into `data/downloads`.
-2. **Lidarr** (Settings): pick the quality profile (`LIDARR_QUALITY_PROFILE_ID`; MP3/AAC only, since Songbird imports `.mp3` and `.m4a`), the metadata profile (`LIDARR_METADATA_PROFILE_ID`; use the built-in "None" profile so an added artist's other albums stay out; check its id with `GET /api/v1/metadataprofile`, usually 2) and the root folder.
+2. **Lidarr** (Settings): pick the quality profile (`LIDARR_QUALITY_PROFILE_ID`; MP3/AAC only, since Songbird imports `.mp3` and `.m4a`), the metadata profile (`LIDARR_METADATA_PROFILE_ID`; use the built-in "None" profile so an added artist's other albums stay out; check its id with `GET /api/v1/metadataprofile`, 2 on a stock install) and the root folder.
 3. **Webhook** (Lidarr > Settings > Connect > Webhook): URL `http://<songbird>:8000/v1/lidarr/webhook`, method POST, events On Grab, On Release Import, On Download Failure, On Import Failure; under Headers add `X-Songbird-Token` = `LIDARR_WEBHOOK_SECRET`. Lidarr's Test answers 204.
 4. **Optional `TRANSMISSION_URL`** for peers, seeders, speed and stall detail. Only `torrent-get` is sent.
 5. Albums Lidarr imports with no Songbird request are imported too, owned by `LIDARR_IMPORT_USER` (default the admin).

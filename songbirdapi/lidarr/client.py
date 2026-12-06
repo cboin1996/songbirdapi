@@ -150,6 +150,17 @@ class LidarrClient:
             "PUT", "/album/monitor", json={"albumIds": album_ids, "monitored": True}
         )
 
+    async def monitor_artist(self, artist_id: int) -> None:
+        """Monitor the artist itself (not its albums).
+
+        ``monitor: "none"`` leaves a new artist unmonitored, and Lidarr's RSS
+        sync skips unmonitored artists. ``monitorNewItems`` stays "none", so
+        no other album is pulled in.
+        """
+        await self._request(
+            "PUT", "/artist/editor", json={"artistIds": [artist_id], "monitored": True}
+        )
+
     async def album_search(self, album_ids: list[int]) -> dict:
         return await self._request(
             "POST", "/command", json={"name": "AlbumSearch", "albumIds": album_ids}

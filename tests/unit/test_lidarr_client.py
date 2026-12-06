@@ -213,3 +213,13 @@ async def test_transmission_rpc_failure_is_unavailable():
     client = TransmissionClient("http://tx:9091/transmission/rpc", session=session)
     with pytest.raises(TransmissionUnavailable):
         await client.torrents(["a"])
+
+
+async def test_monitor_artist_uses_artist_editor():
+    session = FakeSession(FakeResp(202, {}))
+    client = LidarrClient("http://lidarr:8686", "k", session=session)
+    await client.monitor_artist(7)
+    method, url, kw = session.calls[0]
+    assert method == "PUT"
+    assert url == "http://lidarr:8686/api/v1/artist/editor"
+    assert kw["json"] == {"artistIds": [7], "monitored": True}

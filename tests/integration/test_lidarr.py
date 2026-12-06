@@ -19,7 +19,7 @@ import pytest_asyncio
 from httpx import AsyncClient
 from songbirdapi import crud, database, itunes_lookup
 from songbirdapi.lidarr import poller
-from songbirdapi.lidarr.client import LidarrUnavailable
+from songbirdapi.lidarr.client import LidarrError, LidarrUnavailable
 from songbirdapi.lidarr.config import LidarrConfig
 from songbirdapi.models import LidarrRequest, LidarrRequestEvent, Song, UserSong
 from songbirdapi.routers import lidarr as lidarr_router
@@ -72,6 +72,7 @@ class FakeLidarr:
         self.items = {}  # mbid -> lookup item
         self.search_results = []
         self.unavailable = False
+        self.broken = set()  # album ids Lidarr answers 404 for
         self.releases_by_album = {}
         self.queue_records = []
         self.history_records = []
@@ -100,9 +101,12 @@ class FakeLidarr:
     async def add_album(self, item, **kw):
         self._call("add_album", item, kw)
         self._next_album += 1
-        added = {**item, "id": self._next_album}
+        added = {**item, "id": self._next_album, "artistId": self._next_album + 1}
         self.items[item["foreignAlbumId"]] = added
         return added
+
+    async def monitor_artist(self, artist_id):
+        self._call("monitor_artist", artist_id)
 
     async def monitor(self, album_ids):
         self._call("monitor", album_ids)
@@ -125,6 +129,8 @@ class FakeLidarr:
 
     async def history(self, album_id, event_type=None):
         self._call("history", album_id, event_type)
+        if album_id in self.broken:
+            raise LidarrError("lidarr refused GET /history (404)")
         return [
             h
             for h in self.history_records
@@ -373,6 +379,8 @@ async def test_request_new_album_adds_and_searches(
     assert "add_album" in names and "album_search" in names
     added_id = fake_lidarr.items[album_mbid]["id"]
     assert ("album_search", ([added_id],)) in fake_lidarr.calls
+    # a new artist comes in unmonitored; monitor it (not its albums) for RSS
+    assert ("monitor_artist", (added_id + 1,)) in fake_lidarr.calls
     req = await get_request(body["id"])
     assert req.lidarr_album_id == added_id
     assert req.user_id == regular_user.id
@@ -1035,3 +1043,22 @@ async def test_poller_survives_lidarr_outage(
     await poller.tick(cfg, fake_lidarr, fake_tx)  # must not raise
     req = await get_request(body["id"])
     assert req.status == "searching"
+
+
+async def test_poller_one_broken_request_does_not_block_others(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    tag = uuid.uuid4().hex[:6]
+    bad, bad_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, f"Bad {tag}", f"B {tag}"
+    )
+    good, good_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, f"Good {tag}", f"G {tag}"
+    )
+    fake_lidarr.broken.add(fake_lidarr.items[bad_mbid]["id"])
+    for cmd in fake_lidarr.command_state.values():
+        cmd["status"] = "completed"
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    assert (await get_request(bad["id"])).status == "searching"
+    req = await get_request(good["id"])
+    assert req.status == "failed" and req.reason == "no_releases"

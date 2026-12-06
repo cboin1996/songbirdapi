@@ -15,7 +15,7 @@ from .. import database
 from ..models import LidarrRequest
 from . import service
 from . import status as st
-from .client import LidarrClient, LidarrError
+from .client import LidarrClient, LidarrError, LidarrUnavailable
 from .config import LidarrConfig
 from .transmission import TransmissionClient, TransmissionUnavailable
 
@@ -49,41 +49,54 @@ async def tick(
             await _downloading(
                 db, cfg, client, tx, [r for r in open_reqs if r.status == "downloading"]
             )
-        except LidarrError as exc:
+        except LidarrUnavailable as exc:
             logger.info("lidarr poll skipped: %s", exc)
         await db.commit()
 
 
 async def _searching(db, client: LidarrClient, reqs: list[LidarrRequest]) -> None:
     for req in reqs:
-        grabs = await client.history(req.lidarr_album_id, GRABBED)
-        if grabs:
-            g = grabs[0]
-            data = g.get("data") or {}
-            req.status = "downloading"
-            req.download_id = (g.get("downloadId") or "").lower() or req.download_id
-            release = {
-                "title": g.get("sourceTitle"),
-                "indexer": data.get("indexer"),
-                "size": (
-                    int(data["size"]) if str(data.get("size", "")).isdigit() else None
-                ),
-            }
-            service.set_detail(req, release=release, problem=None)
-            service.add_event(
-                db, req, "grabbed", f"grabbed {release['title']}", release
-            )
-            continue
-        detail = req.detail or {}
-        if detail.get("auto_checked"):
-            continue
-        cmd_id = detail.get("command_id")
-        if cmd_id:
+        try:
+            await _search_one(db, client, req)
+        except LidarrUnavailable:
+            raise  # Lidarr is down: stop this tick, try again next one
+        except LidarrError as exc:
+            # this request only (e.g. its album was deleted in Lidarr)
+            logger.info("lidarr poll: request %s skipped: %s", req.id, exc)
+
+
+async def _search_one(db, client: LidarrClient, req: LidarrRequest) -> None:
+    grabs = await client.history(req.lidarr_album_id, GRABBED)
+    if grabs:
+        g = grabs[0]
+        data = g.get("data") or {}
+        req.status = "downloading"
+        req.download_id = (g.get("downloadId") or "").lower() or req.download_id
+        release = {
+            "title": g.get("sourceTitle"),
+            "indexer": data.get("indexer"),
+            "size": (
+                int(data["size"]) if str(data.get("size", "")).isdigit() else None
+            ),
+        }
+        service.set_detail(req, release=release, problem=None)
+        service.add_event(db, req, "grabbed", f"grabbed {release['title']}", release)
+        return
+    detail = req.detail or {}
+    if detail.get("auto_checked"):
+        return
+    cmd_id = detail.get("command_id")
+    if cmd_id:
+        try:
             cmd = await client.command(cmd_id)
-            if (cmd or {}).get("status") not in ("completed", "failed", "aborted"):
-                continue
-        # search finished and nothing was grabbed: say why, once
-        await service.release_check(db, req, client)
+        except LidarrUnavailable:
+            raise
+        except LidarrError:
+            cmd = {"status": "completed"}  # Lidarr forgets old commands
+        if (cmd or {}).get("status") not in ("completed", "failed", "aborted"):
+            return
+    # search finished and nothing was grabbed: say why, once
+    await service.release_check(db, req, client)
 
 
 async def _downloading(

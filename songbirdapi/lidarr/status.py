@@ -187,6 +187,13 @@ def download_snapshot(
                     "no peers to download from"
                     + (f" ({seeds} seeders reported)" if seeds is not None else "")
                 )
+            elif out["seeders"] == 0:
+                peers = torrent.get("peersConnected")
+                problems.append(
+                    f"no seeders: {peers} {'peer' if peers == 1 else 'peers'} "
+                    "connected but nobody has the whole album; "
+                    "retry to try another release"
+                )
             else:
                 problems.append("download is stalled: no progress")
 

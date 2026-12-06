@@ -231,3 +231,22 @@ def test_complete_download_is_not_stalled():
     later = snap(queue(sizeleft=0), prev=first, now=NOW + timedelta(hours=2))
     assert later["progress"] == 100
     assert later["stalled"] is False
+
+
+def test_stall_with_peers_but_no_seeders_says_nobody_has_it_all():
+    # seen live: 3 peers connected, none sending, trackers report 0 seeders
+    s = snap(
+        queue(),
+        torrent(
+            isStalled=True,
+            percentDone=0,
+            peersConnected=3,
+            peersSendingToUs=0,
+            rateDownload=0,
+            trackerStats=[{"seederCount": 0}],
+        ),
+    )
+    assert s["stalled"] is True
+    assert s["problem"] == (
+        "no seeders: 3 peers connected but nobody has the whole album; retry to try another release"
+    )

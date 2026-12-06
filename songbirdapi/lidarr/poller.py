@@ -1,19 +1,26 @@
 """Background status updates for open requests.
 
-Runs only when Lidarr is configured. Each tick makes a handful of calls
-(command status, one queue read, one torrent read) for requests that are
-still searching, downloading or importing; nothing when none are open.
-Failures are logged and retried next tick; the loop never dies on them.
+Runs only when Lidarr is configured. Each tick reads the open requests and
+closes its session before talking to Lidarr; every result is applied to one
+request at a time under ``service.locked``, so a slow Lidarr never holds a
+transaction and a request that moved on meanwhile is left alone.
+
+Per open request a tick makes a few calls: grab history and the search
+command while searching, one queue read and one torrent read for all
+downloads. It never starts a search: users retry. A Lidarr error on one
+request skips that request; Lidarr being down skips the tick.
 """
 
 import asyncio
 import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
 from .. import database
 from ..models import LidarrRequest
-from . import service
+from . import importer, service
 from . import status as st
 from .client import LidarrClient, LidarrError, LidarrUnavailable
 from .config import LidarrConfig
@@ -22,70 +29,103 @@ from .transmission import TransmissionClient, TransmissionUnavailable
 logger = logging.getLogger(__name__)
 
 GRABBED = 1  # Lidarr history event type
+# usable releases found but Lidarr grabbed none in this long: say so
+GRAB_TIMEOUT = timedelta(hours=6)
+# a download that left Lidarr's queue with no import and no files
+GONE_GRACE = timedelta(minutes=10)
+# an import that hasn't finished in this long was interrupted
+IMPORT_STUCK = timedelta(minutes=30)
+
+
+@dataclass
+class Open:
+    id: str
+    status: str
+    album: int
+    download_id: str | None
+    detail: dict
+    last_search_at: datetime | None
+    updated_at: datetime | None
+
+
+async def _open_requests() -> list[Open]:
+    async with database.session_scope() as db:
+        rows = (
+            await db.execute(
+                select(LidarrRequest).where(
+                    LidarrRequest.status.in_(service.OPEN),
+                    LidarrRequest.lidarr_album_id.is_not(None),
+                )
+            )
+        ).scalars()
+        return [
+            Open(
+                r.id,
+                r.status,
+                r.lidarr_album_id,
+                r.download_id,
+                dict(r.detail or {}),
+                r.last_search_at,
+                r.updated_at,
+            )
+            for r in rows
+        ]
+
+
+async def _guarded(coro, what: str) -> None:
+    """Run one step; a Lidarr refusal only skips that step."""
+    try:
+        await coro
+    except LidarrUnavailable:
+        raise
+    except (LidarrError, TransmissionUnavailable) as exc:
+        logger.info("lidarr poll: %s skipped: %s", what, exc)
 
 
 async def tick(
     cfg: LidarrConfig, client: LidarrClient, tx: TransmissionClient | None
 ) -> None:
-    async with database.session_scope() as db:
-        open_reqs = (
-            (
-                await db.execute(
-                    select(LidarrRequest).where(
-                        LidarrRequest.status.in_(service.OPEN),
-                        LidarrRequest.lidarr_album_id.is_not(None),
+    reqs = await _open_requests()
+    if not reqs:
+        return
+    try:
+        for r in reqs:
+            if r.status == "searching":
+                await _guarded(_search_one(client, r), f"request {r.id}")
+        downloading = [r for r in reqs if r.status == "downloading"]
+        if downloading:
+            await _guarded(_downloading(cfg, client, tx, downloading), "downloads")
+        for r in reqs:
+            if r.status == "importing":
+                await _guarded(_importing_one(cfg, client, r), f"request {r.id}")
+    except LidarrUnavailable as exc:
+        logger.info("lidarr poll skipped: %s", exc)
+
+
+async def _search_one(client: LidarrClient, r: Open) -> None:
+    grabs = await client.history(r.album, GRABBED)
+    grab = service.current_grab(grabs, r.last_search_at, r.detail.get("dropped") or [])
+    if grab:
+        async with service.locked(r.id, ("searching",)) as (db, req):
+            if req is not None:
+                service.apply_grab(db, req, grab)
+        return
+
+    if r.detail.get("auto_checked"):
+        started = r.last_search_at
+        if started and service.now() - started > GRAB_TIMEOUT:
+            async with service.locked(r.id, ("searching",)) as (db, req):
+                if req is not None:
+                    service.fail(
+                        db,
+                        req,
+                        "lidarr_error",
+                        "usable releases were found but Lidarr grabbed none; "
+                        "check its download client",
                     )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        if not open_reqs:
-            return
-        try:
-            await _searching(
-                db, client, [r for r in open_reqs if r.status == "searching"]
-            )
-            await _downloading(
-                db, cfg, client, tx, [r for r in open_reqs if r.status == "downloading"]
-            )
-        except LidarrUnavailable as exc:
-            logger.info("lidarr poll skipped: %s", exc)
-        await db.commit()
-
-
-async def _searching(db, client: LidarrClient, reqs: list[LidarrRequest]) -> None:
-    for req in reqs:
-        try:
-            await _search_one(db, client, req)
-        except LidarrUnavailable:
-            raise  # Lidarr is down: stop this tick, try again next one
-        except LidarrError as exc:
-            # this request only (e.g. its album was deleted in Lidarr)
-            logger.info("lidarr poll: request %s skipped: %s", req.id, exc)
-
-
-async def _search_one(db, client: LidarrClient, req: LidarrRequest) -> None:
-    grabs = await client.history(req.lidarr_album_id, GRABBED)
-    if grabs:
-        g = grabs[0]
-        data = g.get("data") or {}
-        req.status = "downloading"
-        req.download_id = (g.get("downloadId") or "").lower() or req.download_id
-        release = {
-            "title": g.get("sourceTitle"),
-            "indexer": data.get("indexer"),
-            "size": (
-                int(data["size"]) if str(data.get("size", "")).isdigit() else None
-            ),
-        }
-        service.set_detail(req, release=release, problem=None)
-        service.add_event(db, req, "grabbed", f"grabbed {release['title']}", release)
         return
-    detail = req.detail or {}
-    if detail.get("auto_checked"):
-        return
-    cmd_id = detail.get("command_id")
+
+    cmd_id = r.detail.get("command_id")
     if cmd_id:
         try:
             cmd = await client.command(cmd_id)
@@ -93,18 +133,36 @@ async def _search_one(db, client: LidarrClient, req: LidarrRequest) -> None:
             raise
         except LidarrError:
             cmd = {"status": "completed"}  # Lidarr forgets old commands
-        if (cmd or {}).get("status") not in ("completed", "failed", "aborted"):
+        state = (cmd or {}).get("status")
+        if state == "failed":
+            msg = (cmd or {}).get("message") or "Lidarr's search failed"
+            async with service.locked(r.id, ("searching",)) as (db, req):
+                if req is not None:
+                    service.fail(db, req, "lidarr_error", f"search failed: {msg}")
             return
-    # search finished and nothing was grabbed: say why, once
-    await service.release_check(db, req, client)
+        if state not in ("completed", "aborted", "cancelled"):
+            return
+
+    # search finished and nothing was grabbed: say why, once. Mark it
+    # checked first so a slow or failing release search isn't repeated.
+    async with service.locked(r.id, ("searching",)) as (db, req):
+        if req is None:
+            return
+        service.set_detail(req, auto_checked=True)
+        req.last_check_at = service.now()
+    releases = await client.releases(r.album)
+    async with service.locked(r.id, ("searching",)) as (db, req):
+        if req is not None:
+            service.apply_check(db, req, releases)
 
 
 async def _downloading(
-    db, cfg: LidarrConfig, client: LidarrClient, tx, reqs: list[LidarrRequest]
+    cfg: LidarrConfig,
+    client: LidarrClient,
+    tx: TransmissionClient | None,
+    reqs: list[Open],
 ) -> None:
-    if not reqs:
-        return
-    records = await client.queue([r.lidarr_album_id for r in reqs])
+    records = await client.queue([r.album for r in reqs])
     by_album: dict[int, dict] = {}
     for rec in records:
         by_album.setdefault(rec.get("albumId"), rec)
@@ -115,17 +173,59 @@ async def _downloading(
         except TransmissionUnavailable as exc:
             logger.info("transmission poll skipped: %s", exc)
     now = service.now()
-    for req in reqs:
-        rec = by_album.get(req.lidarr_album_id)
-        if rec and rec.get("downloadId") and not req.download_id:
-            req.download_id = rec["downloadId"].lower()
-        torrent = torrents.get(req.download_id or "")
+    for r in reqs:
+        rec = by_album.get(r.album)
+        download_id = r.download_id or ((rec or {}).get("downloadId") or "").lower()
+        torrent = torrents.get(download_id or "")
         if rec is None and torrent is None:
-            continue  # finished and left the queue; the import webhook takes it from here
-        snap = st.download_snapshot(
-            rec, torrent, req.detail or {}, now, cfg.stall_minutes
-        )
-        service.apply_snapshot(db, req, snap)
+            await _guarded(_gone(cfg, client, r), f"request {r.id}")
+            continue
+        snap = st.download_snapshot(rec, torrent, r.detail, now, cfg.stall_minutes)
+        async with service.locked(r.id, ("downloading",)) as (db, req):
+            if req is None:
+                continue
+            if download_id and not req.download_id:
+                req.download_id = download_id
+            service.apply_snapshot(db, req, snap)
+
+
+async def _gone(cfg: LidarrConfig, client: LidarrClient, r: Open) -> None:
+    """The download left Lidarr's queue. Normally the import webhook follows;
+    if Lidarr imported without telling us, import its files ourselves."""
+    if await importer.import_from_lidarr(cfg, client, r.id):
+        return
+    async with service.locked(r.id, ("downloading",)) as (db, req):
+        if req is None:
+            return
+        since = (req.detail or {}).get("gone_since")
+        if not since:
+            service.set_detail(req, gone_since=service.now().isoformat())
+            return
+        if service.now() - datetime.fromisoformat(since) >= GONE_GRACE:
+            service.fail(
+                db,
+                req,
+                "download_failed",
+                "the download left Lidarr's queue without being imported",
+            )
+
+
+async def _importing_one(cfg: LidarrConfig, client: LidarrClient, r: Open) -> None:
+    """An import that never finished (restart mid-import): run it again.
+    Settled tracks are skipped, so this only does what's left."""
+    if r.updated_at and service.now() - r.updated_at < IMPORT_STUCK:
+        return
+    if importer._locks.get(r.id) is not None:
+        return  # still running in this process
+    if not await importer.import_from_lidarr(cfg, client, r.id):
+        async with service.locked(r.id, ("importing",)) as (db, req):
+            if req is not None:
+                service.fail(
+                    db,
+                    req,
+                    "import_failed",
+                    "the import was interrupted and Lidarr has no files for it",
+                )
 
 
 async def run(

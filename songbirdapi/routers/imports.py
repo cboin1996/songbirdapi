@@ -55,6 +55,7 @@ async def import_file(
     as_original: bool = False,
     original_filename: str = "",
     fill=None,
+    find_existing=None,
 ) -> Song | None:
     """Import one audio file already at ``dest_path`` (downloads_dir/{uuid}{ext}).
 
@@ -62,6 +63,7 @@ async def import_file(
     song, or None. ``dest_path`` is removed when the file isn't kept, so it
     must be a file this import owns. ``fill(props) -> props`` may add missing
     tags before the publish check (the Lidarr importer fills from iTunes).
+    ``find_existing(db, track, artist)`` replaces the duplicate lookup.
     """
     try:
         props = None
@@ -96,7 +98,9 @@ async def import_file(
 
         # duplicate detection
         if track_name and artist_name:
-            existing = await crud.find_song_by_track_artist(db, track_name, artist_name)
+            existing = await (find_existing or crud.find_song_by_track_artist)(
+                db, track_name, artist_name
+            )
             if existing:
                 if os.path.exists(dest_path):
                     os.remove(dest_path)

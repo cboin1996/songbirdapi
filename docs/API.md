@@ -183,19 +183,29 @@ Song links last 7 days; links that expired over a day ago are deleted when the n
 
 ## lidarr — `/v1/lidarr` (`routers/lidarr.py`)
 
-Album requests through a Lidarr server. Every route answers `404` unless `LIDARR_URL` is set. Any signed-in user can search and request; imported albums are shared originals, like any import that passes the publish bar.
+Album requests through a Lidarr server. Every route answers `404` unless `LIDARR_URL` is set. Any signed-in user can search and request; imported albums are shared originals, like any import that passes the publish bar. Lidarr being slow, down or rate limited answers `503 "music search is busy, try again in a minute"`; Lidarr refusing a call answers `502`.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `GET` | `/search?q=` | cookie | Albums from Lidarr's metadata (2–200 chars, 25 max): title, artist, year, track count, cover, `request` (id + status if already requested) and `in_songbird` (album id + songs the caller can see). `503 "music search is busy, try again in a minute"` when Lidarr or its metadata server is slow or rate limiting |
-| `POST` | `/requests` | cookie | `{foreign_album_id}` (MusicBrainz release group). Adds the album to Lidarr monitored (adding the artist with nothing else monitored) and starts a search. `201` new, `200` when the album is already requested (same request back, nothing sent to Lidarr) |
+| `GET` | `/search?q=` | cookie | Albums from Lidarr's metadata (2–200 chars, 25 max): title, artist, year, track count, cover, `album_type`, `request` (id + status if already requested) and `in_songbird` (album id + songs the caller can see). `429` past 30 searches a minute per user |
+| `POST` | `/requests` | cookie | `{foreign_album_id}` (MusicBrainz release group). New to Lidarr: added monitored (its artist monitored with nothing else) and searched; `201` `searching`. Already in Lidarr with files: those files are imported, nothing is searched; `201` `importing`. Already requested: `200` with that request, nothing sent to Lidarr. `404` unknown album |
 | `GET` | `/requests?scope=mine\|all` | cookie | Newest first, `limit`/`offset`; `all` is admin only (`403`) |
-| `GET` | `/requests/{id}` | cookie | One request with its `events` timeline |
-| `POST` | `/requests/{id}/retry` | cookie | Requester or admin. Drops a stuck download (blocklisting that release) and searches again. `429` within 30 min of the last search, `409` once downloaded |
-| `POST` | `/requests/{id}/check` | cookie | Live search of every indexer to say why nothing was grabbed (no releases, or what rejected them). `429` within 30 min |
-| `POST` | `/webhook` | `X-Songbird-Token` | Lidarr's webhook connection. `202` for Grab, Download, DownloadFailure, ImportFailure; `204` for Test and other events; `401` on a bad or unset secret |
+| `GET` | `/requests/{id}` | cookie | One request with its `events` timeline. Who asked (`requested_by`, events' `data.by`) is shown only to the requester and admins |
+| `POST` | `/requests/{id}/retry` | requester or admin | If Lidarr has the album's files (an import that failed or was interrupted), imports them again. Otherwise drops the request's own stuck download from Lidarr's queue (blocklisting that release; the download client keeps its data) and searches again. `429` within 30 min of the last search; `409` once imported, while an import is running, or when the download finished but Lidarr can't import it / it also carries other albums (an admin's call) |
+| `POST` | `/requests/{id}/check` | requester or admin | Live search of every indexer to say why nothing was grabbed. Only `searching` or `failed` requests (`409` otherwise); `429` within 30 min |
+| `POST` | `/webhook` | `X-Songbird-Token` | Lidarr's webhook connection. `202` for Grab, Download, DownloadFailure, ImportFailure; `204` for Test and other events; `401` bad or unset secret; `400` invalid JSON; `413` over 1 MB |
 
-A request's `status` is `searching`, `downloading`, `importing`, `imported` or `failed`; a failed one has a `reason`: `no_releases`, `all_rejected`, `download_failed`, `import_failed` or `lidarr_error`. `detail` carries what the user needs to see without access to the server: `release` (title, indexer, size), `progress`, `eta_s`, `speed_bps`, `peers`, `seeders`, `stalled`/`stalled_since`, `problem` (plain text such as "no peers to download from"), and `releases_found`/`rejections` after a check. Peers, seeders, speed and torrent errors need `TRANSMISSION_URL`. `tracks_imported`, `tracks_existing` (already in Songbird, left untouched) and `tracks_private` (imported but missing tags, so only the importer sees them) count the import. Nothing searches again on its own: a failed request waits for a retry.
+A request's `status` is `searching`, `downloading`, `importing`, `imported` or `failed`. A failed one has a `reason`:
+
+| reason | when |
+|---|---|
+| `no_releases` | the search found nothing on any indexer |
+| `all_rejected` | releases were found but none was usable (`detail.rejections` says why: too few seeders, wrong album, quality...) |
+| `download_failed` | the torrent client failed it, or it left Lidarr's queue without being imported |
+| `import_failed` | Lidarr or Songbird couldn't import the files |
+| `lidarr_error` | Lidarr's search command failed, or usable releases were found but nothing was grabbed within 6 hours |
+
+`detail` carries what the user needs to see without access to the server: `release` (title, indexer, size), `progress`, `eta_s`, `speed_bps`, `peers`, `seeders`, `stalled`/`stalled_since`, `problem` (plain text such as "no peers to download from"), and `releases_found`/`rejections` after a check. Peers, seeders, speed and torrent errors need `TRANSMISSION_URL`. `tracks_imported`, `tracks_existing` (already in Songbird as a shared song or the importer's own, left untouched) and `tracks_private` (imported but missing tags, so only the importer sees them) count the whole album across imports. Nothing searches again on its own: a failed request waits for a retry. Stalled downloads are reported, not failed.
 
 ## version (`routers/version.py`)
 

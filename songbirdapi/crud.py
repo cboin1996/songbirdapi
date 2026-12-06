@@ -962,6 +962,23 @@ async def find_song_by_track_artist(
     return result.scalars().first()
 
 
+async def find_visible_song_by_track_artist(
+    db: AsyncSession, track_name: str, artist_name: str, user_id: str
+) -> Optional[Song]:
+    """Like find_song_by_track_artist, but only songs ``user_id`` can see:
+    shared ones and their own. Another user's private song doesn't count."""
+    result = await db.execute(
+        select(Song)
+        .where(
+            Song.properties["trackName"].astext == track_name,
+            Song.properties["artistName"].astext == artist_name,
+            or_(Song.owner_id.is_(None), Song.owner_id == user_id),
+        )
+        .order_by(Song.owner_id.is_(None).desc())
+    )
+    return result.scalars().first()
+
+
 async def update_import_job(
     db: AsyncSession,
     job_id: str,

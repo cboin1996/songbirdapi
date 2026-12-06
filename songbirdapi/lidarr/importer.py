@@ -2,8 +2,13 @@
 
 Lidarr's files are never moved, changed or deleted: each one is copied into
 ``downloads_dir`` first and the normal import runs on the copy. A track that
-already exists in Songbird (same title and artist) is skipped and counted;
-the existing song is never touched.
+already exists in Songbird (a shared song, or the importer's own, same
+title and artist) is
+skipped and counted; the existing song is never touched.
+
+Each Lidarr path's outcome is kept in the request (``detail.files``), so a
+repeated or partial import only works on paths not yet settled and the
+counts always describe the whole album.
 """
 
 import asyncio
@@ -12,12 +17,15 @@ import os
 import shutil
 import uuid
 
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from songbirdcore import itunes
 
 from .. import albums, crud, database, itunes_lookup
 from ..dependencies import load_settings
 from ..models import EditJobStatus, ImportJob, LidarrRequest, Song
 from . import service
+from .client import LidarrClient
 from .config import LidarrConfig
 
 logger = logging.getLogger(__name__)
@@ -30,6 +38,8 @@ FILL_FIELDS = (
     "collectionId",
     "trackCount",
 )
+# outcomes that are final for a path; anything else is tried again
+SETTLED = ("shared", "private", "existing", "not_audio", "refused")
 _locks: dict[str, asyncio.Lock] = {}
 
 
@@ -112,6 +122,7 @@ def _read_tags(path: str, ext: str) -> dict:
 
 
 async def import_download(cfg: LidarrConfig, payload: dict) -> None:
+    """Webhook ``Download``: import the files Lidarr just put in its library."""
     album = payload.get("album") or {}
     artist = payload.get("artist") or {}
     mbid = album.get("mbId")
@@ -137,23 +148,99 @@ async def import_download(cfg: LidarrConfig, payload: dict) -> None:
             )
             db.add(req)
             service.add_event(db, req, "requested", "added in Lidarr")
-            await db.commit()
+            try:
+                await db.commit()
+            except IntegrityError:  # the same album's other event got here first
+                await db.rollback()
+                req = await service.by_album(db, mbid, lidarr_album_id)
+                if req is None:
+                    return
         request_id = req.id
 
+    files = [
+        f.get("path") for f in payload.get("trackFiles") or [] if isinstance(f, dict)
+    ]
+    await run_import(
+        cfg, request_id, files, title, artist_name, payload.get("downloadId")
+    )
+
+
+async def import_from_lidarr(
+    cfg: LidarrConfig, client: LidarrClient, request_id: str
+) -> bool:
+    """Import whatever Lidarr has on disk for the request's album.
+
+    For albums Lidarr already had, imports Lidarr did without telling us
+    (manual import, a lost webhook) and interrupted imports. False when
+    Lidarr has no files for it.
+    """
+    async with database.session_scope() as db:
+        req = await db.get(LidarrRequest, request_id)
+        if req is None or not req.lidarr_album_id:
+            return False
+        album_id, title, artist = req.lidarr_album_id, req.title, req.artist
+    found = await client.trackfiles(album_id)
+    files = [f.get("path") for f in found if isinstance(f, dict) and f.get("path")]
+    if not files:
+        return False
+    await run_import(cfg, request_id, files, title, artist, None)
+    return True
+
+
+async def run_import(
+    cfg: LidarrConfig,
+    request_id: str,
+    files: list,
+    title: str,
+    artist_name: str,
+    download_id=None,
+) -> None:
     lock = _locks.setdefault(request_id, asyncio.Lock())
-    async with lock:
-        await _import_locked(cfg, request_id, payload, title, artist_name)
+    try:
+        async with lock:
+            try:
+                await _import_locked(
+                    cfg, request_id, files, title, artist_name, download_id
+                )
+            except Exception:
+                logger.exception("lidarr import failed for request %s", request_id)
+                async with service.locked(request_id) as (db, req):
+                    if req is not None:
+                        service.fail(
+                            db,
+                            req,
+                            "import_failed",
+                            "the import stopped with an error; retry to try again",
+                        )
+    finally:
+        if not lock.locked() and _locks.get(request_id) is lock:
+            _locks.pop(request_id, None)
+
+
+def _counts(outcomes: dict) -> dict:
+    values = list(outcomes.values())
+    return {
+        "imported": values.count("shared") + values.count("private"),
+        "private": values.count("private"),
+        "existing": values.count("existing"),
+        "audio": sum(1 for v in values if v not in ("not_audio",)),
+    }
 
 
 async def _import_locked(
-    cfg: LidarrConfig, request_id: str, payload: dict, title: str, artist_name: str
+    cfg: LidarrConfig,
+    request_id: str,
+    files: list,
+    title: str,
+    artist_name: str,
+    download_id,
 ) -> None:
     from ..routers.imports import _import_semaphore, import_file
 
     settings = load_settings()
-    async with database.session_scope() as db:
-        req = await db.get(LidarrRequest, request_id)
-        was_imported = req.status == "imported"
+    async with service.locked(request_id) as (db, req):
+        if req is None:
+            return
         user_id = req.user_id
         if not user_id:
             user = (
@@ -169,49 +256,66 @@ async def _import_locked(
                 "import_failed",
                 "no Songbird user to import as (set lidarr_import_user)",
             )
-            await db.commit()
             return
-        req.status = "importing"
-        if payload.get("downloadId"):
-            req.download_id = str(payload["downloadId"]).lower()
+        outcomes: dict = dict((req.detail or {}).get("files") or {})
+        album_id = req.album_id
+        req.status, req.reason = "importing", None
+        if download_id:
+            req.download_id = str(download_id).lower()
+        service.set_detail(req, problem=None, stalled=False)
         service.add_event(db, req, "import_started", "importing into Songbird")
-        await db.commit()
 
-    files = [
-        f.get("path") for f in payload.get("trackFiles") or [] if isinstance(f, dict)
+    todo = [
+        p
+        for p in dict.fromkeys(str(f) for f in files if f)
+        if outcomes.get(p) not in SETTLED
     ]
-    tracks = await _itunes_tracks(title, artist_name)
-    imported, existing, private, skipped, failed = 0, 0, 0, 0, 0
-    album_id = None
-    audio_total = 0
+    tracks = await _itunes_tracks(title, artist_name) if todo else []
+    run = {"shared": 0, "private": 0, "existing": 0, "failed": 0, "skipped": 0}
+    new_album = None
+    existing_album = None
 
-    for lidarr_path in files:
-        ext = os.path.splitext(str(lidarr_path or ""))[1].lower()
+    def fill(props):
+        out = dict(props)
+        # tags Lidarr knows even when the file doesn't
+        if not out.get("artistName"):
+            out["artistName"] = artist_name
+        if not out.get("collectionName"):
+            out["collectionName"] = title
+        return fill_missing(out, _match(out, tracks))
+
+    for lidarr_path in todo:
+        ext = os.path.splitext(lidarr_path)[1].lower()
         if ext not in AUDIO:
-            skipped += 1
-            logger.info("lidarr import: skipped %s (not mp3/m4a)", lidarr_path)
+            outcomes[lidarr_path] = "not_audio"
+            run["skipped"] += 1
             continue
-        audio_total += 1
         source = resolve_track_path(lidarr_path, cfg.path_prefix, cfg.music_dir)
         if source is None:
-            skipped += 1
+            outcomes[lidarr_path] = "refused"
+            run["skipped"] += 1
             logger.warning("lidarr import: refused path %s", lidarr_path)
             continue
         props = await asyncio.to_thread(_read_tags, source, ext)
+        track = props.get("trackName") or ""
+        artist = props.get("artistName") or artist_name
         async with database.session_scope() as db:
-            if props.get("trackName") and props.get("artistName"):
-                have = await crud.find_song_by_track_artist(
-                    db, props["trackName"], props["artistName"]
+            if track and artist:
+                have = await crud.find_visible_song_by_track_artist(
+                    db, track, artist, user_id
                 )
                 if have:
-                    existing += 1
-                    album_id = album_id or have.album_id
+                    outcomes[lidarr_path] = "existing"
+                    run["existing"] += 1
+                    if have.owner_id is None:  # never link a private album
+                        existing_album = existing_album or have.album_id
                     continue
             dest = os.path.join(settings.downloads_dir, f"{uuid.uuid4()}{ext}")
             try:
                 await asyncio.to_thread(shutil.copyfile, source, dest)
             except OSError as exc:
-                failed += 1
+                outcomes[lidarr_path] = "failed"
+                run["failed"] += 1
                 logger.warning("lidarr import: copy failed for %s: %s", source, exc)
                 continue
             job = await crud.create_import_job(db, user_id, os.path.basename(source))
@@ -225,46 +329,52 @@ async def _import_locked(
                     user_id,
                     as_original=True,
                     original_filename=os.path.basename(source),
-                    fill=lambda p: fill_missing(p, _match(p, tracks)),
+                    fill=fill,
+                    find_existing=lambda d, t, a: crud.find_visible_song_by_track_artist(
+                        d, t, a, user_id
+                    ),
                 )
             if song is None:
-                # duplicate found by the import itself, or a bad file
                 settled = await db.get(ImportJob, job.id, populate_existing=True)
                 if settled is not None and settled.status == EditJobStatus.duplicate:
-                    existing += 1
+                    outcomes[lidarr_path] = "existing"
+                    run["existing"] += 1
                 else:
-                    failed += 1
+                    outcomes[lidarr_path] = "failed"
+                    run["failed"] += 1
                 continue
-            imported += 1
-            if song.owner_id is not None:
-                private += 1
-            album_id = album_id or song.album_id
+            kind = "private" if song.owner_id is not None else "shared"
+            outcomes[lidarr_path] = kind
+            run[kind] += 1
+            new_album = new_album or song.album_id
 
-    async with database.session_scope() as db:
-        req = await db.get(LidarrRequest, request_id)
-        if not (was_imported and imported == 0):
-            req.tracks_total = audio_total
-            req.tracks_imported = imported
-            req.tracks_existing = existing
-            req.tracks_private = private
-        if album_id and not req.album_id:
-            req.album_id = album_id
-        if imported == 0 and existing == 0 and not was_imported:
+    async with service.locked(request_id) as (db, req):
+        if req is None:
+            return
+        total = _counts(outcomes)
+        req.tracks_total = max(req.tracks_total or 0, total["audio"])
+        req.tracks_imported = total["imported"]
+        req.tracks_existing = total["existing"]
+        req.tracks_private = total["private"]
+        req.album_id = new_album or album_id or existing_album
+        service.set_detail(req, files=outcomes)
+        if total["imported"] == 0 and total["existing"] == 0:
             service.fail(
                 db,
                 req,
                 "import_failed",
                 "no playable tracks (.mp3 or .m4a) could be imported",
             )
-        else:
-            req.status, req.reason = "imported", None
-            parts = [f"{imported} imported"]
-            if existing:
-                parts.append(f"{existing} already in Songbird")
-            if private:
-                parts.append(f"{private} need tags before they're shared")
-            if failed or skipped:
-                parts.append(f"{failed + skipped} skipped")
-            service.set_detail(req, problem=None, stalled=False, progress=100)
-            service.add_event(db, req, "imported", ", ".join(parts))
-        await db.commit()
+            return
+        req.status, req.reason = "imported", None
+        parts = [f"{run['shared'] + run['private']} imported"]
+        if run["existing"]:
+            parts.append(f"{run['existing']} already in Songbird")
+        if run["private"]:
+            parts.append(f"{run['private']} need tags before they're shared")
+        if run["failed"] or run["skipped"]:
+            parts.append(f"{run['failed'] + run['skipped']} skipped")
+        if not todo:
+            parts = ["nothing new to import"]
+        service.set_detail(req, problem=None, stalled=False, progress=100)
+        service.add_event(db, req, "imported", ", ".join(parts))

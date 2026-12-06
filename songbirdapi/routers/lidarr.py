@@ -7,6 +7,8 @@ import hmac
 import json
 import logging
 import re
+import time
+from collections import deque
 from datetime import timedelta
 
 from fastapi import (
@@ -22,7 +24,7 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +34,7 @@ from ..lidarr import config as lidarr_config
 from ..lidarr import importer, service
 from ..lidarr.client import LidarrClient, LidarrError, LidarrUnavailable
 from ..lidarr.config import LidarrConfig
+from ..lidarr.poller import IMPORT_STUCK
 from ..lidarr.transmission import TransmissionClient
 from ..models import (
     Album,
@@ -46,6 +49,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/lidarr", tags=["lidarr"])
 
 RETRY_EVERY = timedelta(minutes=30)
+# per user: searches reach Lidarr's shared, rate-limited metadata server
+SEARCH_LIMIT, SEARCH_WINDOW_S = 30, 60
 CHECK_EVERY = timedelta(minutes=30)
 WEBHOOK_MAX_BYTES = 1_000_000
 BUSY = "music search is busy, try again in a minute"
@@ -53,6 +58,7 @@ _MBID = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-
 
 _cfg = lidarr_config.from_settings(load_settings())
 _client: LidarrClient | None = None
+_searches: dict[str, deque] = {}
 _tx: TransmissionClient | None = None
 
 
@@ -130,7 +136,12 @@ async def _load(db: AsyncSession, request_id: str) -> LidarrRequest:
     return req
 
 
-async def _out(db: AsyncSession, req: LidarrRequest, with_events: bool = False) -> dict:
+async def _out(
+    db: AsyncSession,
+    req: LidarrRequest,
+    with_events: bool = False,
+    viewer: User | None = None,
+) -> dict:
     events = None
     if with_events:
         events = (
@@ -145,7 +156,8 @@ async def _out(db: AsyncSession, req: LidarrRequest, with_events: bool = False) 
             .all()
         )
     names = await _usernames(db, [req])
-    return service.public(req, events, names.get(req.user_id))
+    show = viewer is None or req.user_id == viewer.id or viewer.role == Role.admin
+    return service.public(req, events, names.get(req.user_id), show_user=show)
 
 
 # --- search ---------------------------------------------------------------
@@ -159,6 +171,13 @@ async def search(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    recent = _searches.setdefault(current_user.id, deque())
+    now_s = time.monotonic()
+    while recent and now_s - recent[0] > SEARCH_WINDOW_S:
+        recent.popleft()
+    if len(recent) >= SEARCH_LIMIT:
+        raise HTTPException(status_code=429, detail="too many searches, wait a minute")
+    recent.append(now_s)
     try:
         found = await client.lookup(q)
     except LidarrUnavailable as exc:
@@ -236,6 +255,7 @@ class RequestBody(BaseModel):
 async def create_request(
     body: RequestBody,
     response: Response,
+    background: BackgroundTasks,
     cfg: LidarrConfig = Depends(get_lidarr_config),
     client: LidarrClient = Depends(get_lidarr_client),
     db: AsyncSession = Depends(get_db),
@@ -249,14 +269,23 @@ async def create_request(
     ).scalar_one_or_none()
     if existing:
         response.status_code = status.HTTP_200_OK
-        return await _out(db, existing)
+        return await _out(db, existing, viewer=current_user)
+    await db.commit()  # no transaction held across Lidarr calls
+    has_files = False
     try:
         item = await client.lookup_mbid(mbid)
         if item is None:
             raise HTTPException(status_code=404, detail="album not found")
         if item.get("id"):
             lidarr_id = item["id"]
-            await client.monitor([lidarr_id])
+            album = await client.album(lidarr_id)
+            has_files = ((album or {}).get("statistics") or {}).get(
+                "trackFileCount"
+            ) or 0
+            # Already on disk: import those files. Never monitor or search,
+            # which could make Lidarr replace the owner's files with an upgrade.
+            if not has_files:
+                await client.monitor([lidarr_id])
         else:
             added = await client.add_album(
                 item,
@@ -288,7 +317,7 @@ async def create_request(
         year=_year(item),
         cover_url=_cover(item),
         tracks_total=_track_count(item) or 0,
-        status="searching",
+        status="importing" if has_files else "searching",
         detail={},
     )
     db.add(req)
@@ -302,16 +331,40 @@ async def create_request(
             )
         ).scalar_one()
         response.status_code = status.HTTP_200_OK
-        return await _out(db, raced)
-    service.add_event(db, req, "requested", f"requested by {current_user.username}")
-    try:
-        await service.start_search(db, req, client)
-    except LidarrError as exc:
-        service.set_detail(req, problem="search could not start yet; use retry")
-        logger.info("lidarr search not started: %s", exc)
-    await db.commit()
+        return await _out(db, raced, viewer=current_user)
+    service.add_event(db, req, "requested", "requested", {"by": current_user.username})
+    if has_files:
+        service.add_event(
+            db, req, "in_lidarr", "Lidarr already has this album; importing its files"
+        )
+        await db.commit()
+        background.add_task(_import_from_lidarr, cfg, client, req.id)
+    else:
+        await db.commit()
+        try:
+            command = await client.album_search([lidarr_id])
+        except LidarrError as exc:
+            logger.info("lidarr search not started: %s", exc)
+            service.set_detail(req, problem="search could not start yet; use retry")
+        else:
+            service.searched(db, req, command)
+        await db.commit()
     response.status_code = status.HTTP_201_CREATED
-    return await _out(db, req)
+    return await _out(db, req, viewer=current_user)
+
+
+async def _import_from_lidarr(cfg: LidarrConfig, client: LidarrClient, request_id: str):
+    """Background import of an album's files already in Lidarr."""
+    try:
+        if await importer.import_from_lidarr(cfg, client, request_id):
+            return
+        message = "Lidarr has no files for this album any more; retry to search"
+    except Exception:
+        logger.exception("lidarr import from library failed for %s", request_id)
+        message = "Lidarr's files could not be read; retry to try again"
+    async with service.locked(request_id, ("importing",)) as (db, req):
+        if req is not None:
+            service.fail(db, req, "import_failed", message)
 
 
 @router.get("/requests")
@@ -357,15 +410,40 @@ async def get_request(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return await _out(db, await _load(db, request_id), with_events=True)
+    req = await _load(db, request_id)
+    return await _out(db, req, with_events=True, viewer=current_user)
 
 
-def _too_soon(last, every: timedelta) -> bool:
-    return bool(last) and service.now() - last < every
+def _owns(req: LidarrRequest, user: User) -> bool:
+    return req.user_id == user.id or user.role == Role.admin
+
+
+def _stuck_import(req: LidarrRequest) -> bool:
+    return (
+        req.status == "importing"
+        and req.updated_at is not None
+        and service.now() - req.updated_at >= IMPORT_STUCK
+    )
+
+
+async def _unclaim(db: AsyncSession, request_id: str, column: str, value) -> None:
+    """Give the rate-limit stamp back when the action didn't happen."""
+    await db.execute(
+        update(LidarrRequest)
+        .where(LidarrRequest.id == request_id)
+        .values({column: value})
+    )
+    await db.commit()
+
+
+# Lidarr queue states a retry may drop: still downloading, or already failed.
+# Finished downloads waiting for (or blocked from) import are never dropped.
+_DROPPABLE = {"downloading", "downloadFailed", "downloadFailedPending"}
 
 
 @router.post("/requests/{request_id}/retry")
 async def retry_request(
+    background: BackgroundTasks,
     request_id: str = Path(..., max_length=64),
     cfg: LidarrConfig = Depends(get_lidarr_config),
     client: LidarrClient = Depends(get_lidarr_client),
@@ -373,29 +451,77 @@ async def retry_request(
     current_user: User = Depends(get_current_user),
 ):
     req = await _load(db, request_id)
-    if req.user_id != current_user.id and current_user.role != Role.admin:
+    if not _owns(req, current_user):
         raise HTTPException(
             status_code=403, detail="only the requester or an admin can retry"
         )
-    if req.status in ("importing", "imported"):
+    if req.status == "imported" or (
+        req.status == "importing" and not _stuck_import(req)
+    ):
         raise HTTPException(status_code=409, detail="already downloaded")
-    if _too_soon(req.last_search_at, RETRY_EVERY):
+    album_id, download_id = req.lidarr_album_id, req.download_id
+    previous = req.last_search_at
+    if not await service.claim(db, req.id, "last_search_at", RETRY_EVERY):
         raise HTTPException(
             status_code=429, detail="searched recently, try again later"
         )
     try:
-        if req.status == "downloading" or req.download_id:
-            for rec in await client.queue([req.lidarr_album_id]):
-                await client.remove_queue(rec["id"])
-            req.download_id = None
-        await service.start_search(db, req, client)
+        album = await client.album(album_id)
+        if ((album or {}).get("statistics") or {}).get("trackFileCount"):
+            # Lidarr has the files (an import that failed or never finished)
+            async with service.locked(req.id) as (ldb, locked_req):
+                locked_req.status, locked_req.reason = "importing", None
+                service.set_detail(locked_req, problem=None)
+                service.add_event(
+                    ldb,
+                    locked_req,
+                    "retried",
+                    "retried: importing Lidarr's files again",
+                    {"by": current_user.username},
+                )
+            background.add_task(_import_from_lidarr, cfg, client, req.id)
+            await db.refresh(req)
+            return await _out(db, req, viewer=current_user)
+        if download_id:
+            mine = [
+                q
+                for q in await client.queue(None)
+                if (q.get("downloadId") or "").lower() == download_id
+            ]
+            if any(q.get("albumId") != album_id for q in mine):
+                await _unclaim(db, req.id, "last_search_at", previous)
+                raise HTTPException(
+                    status_code=409,
+                    detail="this download also carries other albums; ask an admin",
+                )
+            if any(q.get("trackedDownloadState") not in _DROPPABLE for q in mine):
+                await _unclaim(db, req.id, "last_search_at", previous)
+                raise HTTPException(
+                    status_code=409,
+                    detail="the download finished but Lidarr hasn't imported it; "
+                    "ask an admin to look in Lidarr",
+                )
+            for q in mine:
+                await client.remove_queue(q["id"])
+        command = await client.album_search([album_id])
     except LidarrUnavailable as exc:
+        await _unclaim(db, req.id, "last_search_at", previous)
         raise _unavailable(exc)
     except LidarrError as exc:
+        await _unclaim(db, req.id, "last_search_at", previous)
         raise HTTPException(status_code=502, detail="lidarr refused the retry") from exc
-    service.add_event(db, req, "retried", f"retried by {current_user.username}")
-    await db.commit()
-    return await _out(db, req)
+    async with service.locked(req.id) as (ldb, locked_req):
+        dropped = list((locked_req.detail or {}).get("dropped") or [])
+        if download_id and download_id not in dropped:
+            dropped.append(download_id)
+        locked_req.download_id = None
+        service.set_detail(locked_req, dropped=dropped[-20:])
+        service.searched(ldb, locked_req, command)
+        service.add_event(
+            ldb, locked_req, "retried", "retried", {"by": current_user.username}
+        )
+    await db.refresh(req)
+    return await _out(db, req, viewer=current_user)
 
 
 @router.post("/requests/{request_id}/check")
@@ -407,18 +533,31 @@ async def check_request(
     current_user: User = Depends(get_current_user),
 ):
     req = await _load(db, request_id)
-    if req.status in ("importing", "imported"):
-        raise HTTPException(status_code=409, detail="already downloaded")
-    if _too_soon(req.last_check_at, CHECK_EVERY):
+    if not _owns(req, current_user):
+        raise HTTPException(
+            status_code=403, detail="only the requester or an admin can check"
+        )
+    if req.status not in ("searching", "failed"):
+        raise HTTPException(
+            status_code=409,
+            detail="only a request that is searching or failed can be checked",
+        )
+    previous = req.last_check_at
+    if not await service.claim(db, req.id, "last_check_at", CHECK_EVERY):
         raise HTTPException(status_code=429, detail="checked recently, try again later")
     try:
-        await service.release_check(db, req, client)
+        releases = await client.releases(req.lidarr_album_id)
     except LidarrUnavailable as exc:
+        await _unclaim(db, req.id, "last_check_at", previous)
         raise _unavailable(exc)
     except LidarrError as exc:
+        await _unclaim(db, req.id, "last_check_at", previous)
         raise HTTPException(status_code=502, detail="lidarr refused the check") from exc
-    await db.commit()
-    return await _out(db, req)
+    async with service.locked(req.id, ("searching", "failed")) as (ldb, locked_req):
+        if locked_req is not None:
+            service.apply_check(ldb, locked_req, releases)
+    await db.refresh(req)
+    return await _out(db, req, viewer=current_user)
 
 
 # --- webhook --------------------------------------------------------------

@@ -1,24 +1,35 @@
-"""Request state changes shared by the routes, webhook and poller.
+"""Request state changes shared by the routes, webhook, importer and poller.
 
-Each function takes a session and a loaded ``LidarrRequest``; callers commit.
+Lidarr calls can take minutes (a live release search hits every indexer),
+so no caller holds a database transaction across one: read what's needed,
+close or commit, call Lidarr, then apply the result under ``locked``, which
+re-reads the row with ``FOR UPDATE`` and skips it if its status moved on.
 """
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .. import database
 from ..models import LidarrRequest, LidarrRequestEvent
 from . import status as st
-from .client import LidarrClient
 
 logger = logging.getLogger(__name__)
 
 OPEN = ("searching", "downloading", "importing")
 # detail keys kept for the server only
-INTERNAL = ("progress_at", "command_id", "auto_checked")
+INTERNAL = (
+    "progress_at",
+    "command_id",
+    "auto_checked",
+    "files",
+    "dropped",
+    "gone_since",
+)
 
 
 def now() -> datetime:
@@ -59,6 +70,49 @@ def fail(
     add_event(db, req, "failed", message, {"reason": reason})
 
 
+@asynccontextmanager
+async def locked(request_id: str, statuses: tuple[str, ...] | None = None):
+    """A session and the request row locked for update, or None.
+
+    None when the row is gone or its status is no longer one of ``statuses``
+    (someone else moved it on while we were talking to Lidarr). Commits on
+    a clean exit.
+    """
+    async with database.session_scope() as db:
+        req = (
+            await db.execute(
+                select(LidarrRequest)
+                .where(LidarrRequest.id == request_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if req is not None and statuses is not None and req.status not in statuses:
+            req = None
+        yield db, req
+        await db.commit()
+
+
+async def claim(
+    db: AsyncSession, request_id: str, column: str, every: timedelta
+) -> bool:
+    """Atomically stamp ``column`` (last_search_at / last_check_at) unless it was
+    stamped within ``every``. True when this caller won; commits."""
+    col = getattr(LidarrRequest, column)
+    stamped = (
+        await db.execute(
+            update(LidarrRequest)
+            .where(
+                LidarrRequest.id == request_id,
+                or_(col.is_(None), col < now() - every),
+            )
+            .values({column: now()})
+            .returning(LidarrRequest.id)
+        )
+    ).scalar_one_or_none()
+    await db.commit()
+    return stamped is not None
+
+
 async def by_download_id(db: AsyncSession, download_id: str) -> LidarrRequest | None:
     if not download_id:
         return None
@@ -96,29 +150,29 @@ async def by_album(
     return None
 
 
-async def start_search(
-    db: AsyncSession, req: LidarrRequest, client: LidarrClient
-) -> None:
-    cmd = await client.album_search([req.lidarr_album_id])
+def searched(db: AsyncSession, req: LidarrRequest, command: dict | None) -> None:
+    """Record a search Lidarr just started (the caller already ran it)."""
     req.status, req.reason = "searching", None
     req.last_search_at = now()
-    detail = {k: v for k, v in (req.detail or {}).items() if k in ("release",)}
+    keep = {
+        k: v
+        for k, v in (req.detail or {}).items()
+        if k in ("release", "dropped", "files")
+    }
     req.detail = {
-        **detail,
-        "command_id": (cmd or {}).get("id"),
+        **keep,
+        "command_id": (command or {}).get("id"),
         "auto_checked": False,
         "problem": None,
         "rejections": [],
         "stalled": False,
     }
+    req.updated_at = now()
     add_event(db, req, "searched", "searching the indexers")
 
 
-async def release_check(
-    db: AsyncSession, req: LidarrRequest, client: LidarrClient
-) -> None:
-    """Live search of every indexer, to say why nothing was grabbed."""
-    releases = await client.releases(req.lidarr_album_id)
+def apply_check(db: AsyncSession, req: LidarrRequest, releases: list[dict]) -> None:
+    """Record a live release search: why nothing was grabbed, if it can say."""
     reason, summary = st.check_outcome(releases)
     req.last_check_at = now()
     set_detail(
@@ -136,9 +190,61 @@ async def release_check(
         add_event(db, req, "checked", msg, summary)
         fail(db, req, reason, msg)
     else:
-        msg = f"{summary['approved']} usable releases found; Lidarr will grab one"
+        msg = f"{summary['approved']} usable releases found; " + (
+            "retry to search again"
+            if req.status == "failed"
+            else "Lidarr will grab one"
+        )
         add_event(db, req, "checked", msg, summary)
         set_detail(req, problem=None)
+
+
+def _when(value) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def current_grab(
+    grabs: list[dict], since: datetime | None, dropped: list[str]
+) -> dict | None:
+    """The newest grab made for the current search, if any.
+
+    Lidarr's history keeps every old grab; one from before the last search
+    (or a download the user already dropped with retry) isn't this one.
+    """
+    for g in grabs:  # newest first
+        if (g.get("downloadId") or "").lower() in dropped:
+            continue
+        when = _when(g.get("date"))
+        if since is not None and (when is None or when < since - timedelta(seconds=5)):
+            continue
+        return g
+    return None
+
+
+def apply_grab(db: AsyncSession, req: LidarrRequest, grab: dict) -> None:
+    data = grab.get("data") or {}
+    size = data.get("size")
+    release = {
+        "title": grab.get("sourceTitle"),
+        "indexer": data.get("indexer"),
+        "size": int(size) if str(size or "").isdigit() else None,
+    }
+    req.status, req.reason = "downloading", None
+    req.download_id = (grab.get("downloadId") or "").lower() or req.download_id
+    set_detail(
+        req,
+        release=release,
+        problem=None,
+        stalled=False,
+        progress=0,
+        progress_at=None,
+        gone_since=None,
+    )
+    add_event(db, req, "grabbed", f"grabbed {release['title']}", release)
 
 
 def apply_snapshot(db: AsyncSession, req: LidarrRequest, snap: dict) -> None:
@@ -157,7 +263,7 @@ def apply_snapshot(db: AsyncSession, req: LidarrRequest, snap: dict) -> None:
     elif prev.get("stalled") and not snap["stalled"]:
         add_event(db, req, "resumed", "download is moving again")
     failed = snap.pop("failed", None)
-    set_detail(req, **snap)
+    set_detail(req, gone_since=None, **snap)
     if failed:
         fail(db, req, failed, snap.get("problem") or "download failed")
 
@@ -166,7 +272,9 @@ def public(
     req: LidarrRequest,
     events: list[LidarrRequestEvent] | None = None,
     username: str | None = None,
+    show_user: bool = True,
 ) -> dict:
+    """The API view. ``show_user`` False hides who asked (other users' view)."""
     out = {
         "id": req.id,
         "foreign_album_id": req.foreign_album_id,
@@ -176,7 +284,7 @@ def public(
         "cover_url": req.cover_url,
         "status": req.status,
         "reason": req.reason,
-        "requested_by": username,
+        "requested_by": username if show_user else None,
         "from_lidarr": req.user_id is None,
         "detail": {k: v for k, v in (req.detail or {}).items() if k not in INTERNAL},
         "album_id": req.album_id,
@@ -197,7 +305,11 @@ def public(
                 "at": e.at.isoformat() if e.at else None,
                 "kind": e.kind,
                 "message": e.message,
-                "data": e.data,
+                "data": (
+                    e.data
+                    if show_user
+                    else {k: v for k, v in (e.data or {}).items() if k != "by"}
+                ),
             }
             for e in events
         ]

@@ -107,6 +107,10 @@ docker exec songbirdapi-postgres psql -U songbirdapi -d postgres \
 | integration/test_downloads.py | POST/GET/DELETE /v1/download                             | does not exercise the actual yt-dlp path         |
 | integration/test_edit.py      | save/get/delete draft, create+poll edit job              | jobs run as background tasks against the test DB |
 | integration/test_imports.py   | upload mp3/m4a, list, get, isolation between users       | uses minimal mp3 byte string                     |
+| unit/test_lidarr_client.py    | Lidarr + Transmission clients: URLs, bodies, errors, lookup cache, safe queue removal | a fake `requests` session |
+| unit/test_lidarr_status.py    | plain-language status: release rejections, progress, stall, problems | pure functions |
+| unit/test_lidarr_importer.py  | Lidarr path checks (prefix, `..`, symlinks), fill-only-missing tags | temp dirs |
+| integration/test_lidarr.py    | album requests: search, request, retry/check, webhook import, poller recovery, never touching Lidarr's or users' files | Lidarr and Transmission faked through dependency overrides; needs ffmpeg |
 | integration/test_library.py   | add/remove/list, bulk remove, position update, publish   |                                                  |
 | integration/test_player.py    | GET/PUT /v1/player/state, queue persistence              |                                                  |
 | integration/test_playlists.py | CRUD, songs, reorder, bulk add, cross-user isolation     |                                                  |

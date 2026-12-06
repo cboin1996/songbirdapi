@@ -73,6 +73,7 @@ class FakeLidarr:
         self.search_results = []
         self.unavailable = False
         self.broken = set()  # album ids Lidarr answers 404 for
+        self.files_by_album = {}  # album id -> [lidarr paths] already on disk
         self.releases_by_album = {}
         self.queue_records = []
         self.history_records = []
@@ -125,7 +126,21 @@ class FakeLidarr:
 
     async def queue(self, album_ids):
         self._call("queue", album_ids)
+        if album_ids is None:
+            return list(self.queue_records)
         return [q for q in self.queue_records if q["albumId"] in album_ids]
+
+    async def album(self, album_id):
+        self._call("album", album_id)
+        files = self.files_by_album.get(album_id, [])
+        return {"id": album_id, "statistics": {"trackFileCount": len(files)}}
+
+    async def trackfiles(self, album_id):
+        self._call("trackfiles", album_id)
+        return [
+            {"id": i, "path": p}
+            for i, p in enumerate(self.files_by_album.get(album_id, []))
+        ]
 
     async def history(self, album_id, event_type=None):
         self._call("history", album_id, event_type)
@@ -1062,3 +1077,411 @@ async def test_poller_one_broken_request_does_not_block_others(
     assert (await get_request(bad["id"])).status == "searching"
     req = await get_request(good["id"])
     assert req.status == "failed" and req.reason == "no_releases"
+
+
+# --- review round 1 -------------------------------------------------------
+
+
+async def set_state(request_id, **fields):
+    async with read_db() as db:
+        req = (
+            await db.execute(
+                select(LidarrRequest).where(LidarrRequest.id == request_id)
+            )
+        ).scalar_one()
+        for k, v in fields.items():
+            setattr(req, k, v)
+        await db.commit()
+
+
+def ago(**kw):
+    return datetime.now(timezone.utc) - timedelta(**kw)
+
+
+def grab(album_id, download_id, when, title="Old.Release"):
+    return {
+        "albumId": album_id,
+        "eventType": 1,
+        "downloadId": download_id,
+        "sourceTitle": title,
+        "date": when.isoformat().replace("+00:00", "Z"),
+        "data": {"indexer": "Knaben", "size": "1000"},
+    }
+
+
+async def test_poller_ignores_grabs_from_before_the_current_search(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    tag = uuid.uuid4().hex[:6]
+    body, album_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, f"Old {tag}", f"G {tag}"
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    fake_lidarr.history_records.append(grab(lidarr_id, "OLDHASH", ago(hours=2)))
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    assert (await get_request(body["id"])).status == "searching"
+    fake_lidarr.history_records.insert(
+        0,
+        grab(
+            lidarr_id,
+            "NEWHASH",
+            datetime.now(timezone.utc) + timedelta(seconds=1),
+            "New",
+        ),
+    )
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    req = await get_request(body["id"])
+    assert req.status == "downloading"
+    assert req.download_id == "newhash"
+    assert req.detail["release"]["title"] == "New"
+
+
+async def test_retry_drops_only_its_own_download_and_never_deletes_data(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    tag = uuid.uuid4().hex[:6]
+    body, album_mbid, cookies = await create_request(
+        test_client, regular_user, fake_lidarr, f"Stall {tag}", f"H {tag}"
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    await set_state(
+        body["id"],
+        status="downloading",
+        download_id=f"stuck{tag}",
+        last_search_at=ago(hours=1),
+    )
+    fake_lidarr.queue_records += [
+        {
+            "id": 71,
+            "albumId": lidarr_id,
+            "downloadId": f"STUCK{tag}".upper(),
+            "trackedDownloadState": "downloading",
+        },
+        {
+            "id": 72,
+            "albumId": lidarr_id + 999,
+            "downloadId": "SOMEONEELSE",
+            "trackedDownloadState": "downloading",
+        },
+    ]
+    # the stuck grab is still in Lidarr's history, dated just now
+    fake_lidarr.history_records.append(
+        grab(lidarr_id, f"STUCK{tag}".upper(), datetime.now(timezone.utc))
+    )
+    resp = await test_client.post(
+        lidarr_request_retry_path(body["id"]), cookies=cookies
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "searching"
+    removed = [c[1][0] for c in fake_lidarr.calls if c[0] == "remove_queue"]
+    assert removed == [71]
+    # the dropped download's grab never flips the request back
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    assert (await get_request(body["id"])).status == "searching"
+
+
+async def test_retry_leaves_finished_or_shared_downloads_alone(
+    test_client, regular_user, fake_lidarr, lidarr_on
+):
+    tag = uuid.uuid4().hex[:6]
+    body, album_mbid, cookies = await create_request(
+        test_client, regular_user, fake_lidarr, f"Done {tag}", f"I {tag}"
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    await set_state(
+        body["id"],
+        status="failed",
+        reason="import_failed",
+        download_id=f"done{tag}",
+        last_search_at=ago(hours=1),
+    )
+    record = {
+        "id": 81,
+        "albumId": lidarr_id,
+        "downloadId": f"DONE{tag}".upper(),
+        "trackedDownloadState": "importBlocked",
+    }
+    fake_lidarr.queue_records.append(record)
+    url = lidarr_request_retry_path(body["id"])
+    assert (await test_client.post(url, cookies=cookies)).status_code == 409
+    # a box set carrying another album too
+    record["trackedDownloadState"] = "downloading"
+    fake_lidarr.queue_records.append({**record, "id": 82, "albumId": lidarr_id + 1})
+    # the refused retry gave its rate-limit stamp back: 409 again, not 429
+    assert (await test_client.post(url, cookies=cookies)).status_code == 409
+    assert "remove_queue" not in fake_lidarr.names()
+
+
+async def test_request_for_album_lidarr_has_imports_its_files_without_searching(
+    test_client, regular_user, fake_lidarr, lidarr_on, music_dir
+):
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Owned {tag}", f"Album {tag}"
+    lidarr_id = random.randint(10**6, 10**9)
+    album_mbid = mbid()
+    fake_lidarr.items[album_mbid] = lookup_item(
+        album_mbid, title, artist, in_lidarr_id=lidarr_id
+    )
+    make_audio(
+        music_dir / artist / "01.mp3", ".mp3", f"o {tag}", artist, title, genre="Pop"
+    )
+    fake_lidarr.files_by_album[lidarr_id] = [f"/music/{artist}/01.mp3"]
+    cookies = await login(test_client, regular_user)
+    resp = await test_client.post(
+        LIDARR_REQUESTS, json={"foreign_album_id": album_mbid}, cookies=cookies
+    )
+    assert resp.status_code == 201
+    assert resp.json()["status"] == "importing"
+    # never monitor or search an album on disk: Lidarr could replace its files
+    assert "monitor" not in fake_lidarr.names()
+    assert "album_search" not in fake_lidarr.names()
+    req = await get_request(resp.json()["id"])
+    assert req.status == "imported"
+    assert req.tracks_imported == 1
+    assert (music_dir / artist / "01.mp3").exists()
+
+
+async def test_check_only_for_owner_and_not_while_downloading(
+    test_client, regular_user, import_user, fake_lidarr, lidarr_on
+):
+    tag = uuid.uuid4().hex[:6]
+    body, _, cookies = await create_request(
+        test_client, regular_user, fake_lidarr, f"Chk {tag}", f"J {tag}"
+    )
+    other = await login(test_client, import_user)
+    url = lidarr_request_check_path(body["id"])
+    assert (await test_client.post(url, cookies=other)).status_code == 403
+    await set_state(body["id"], status="downloading", download_id=f"d{tag}")
+    assert (await test_client.post(url, cookies=cookies)).status_code == 409
+    assert "releases" not in fake_lidarr.names()
+
+
+async def test_poller_imports_when_lidarr_imported_without_webhook(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg, music_dir
+):
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Quiet {tag}", f"Album {tag}"
+    body, album_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, title, artist
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    await set_state(body["id"], status="downloading", download_id=f"q{tag}")
+    make_audio(
+        music_dir / artist / "01.mp3", ".mp3", f"q {tag}", artist, title, genre="Pop"
+    )
+    fake_lidarr.files_by_album[lidarr_id] = [f"/music/{artist}/01.mp3"]
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    req = await get_request(body["id"])
+    assert req.status == "imported"
+    assert req.tracks_imported == 1
+
+
+async def test_poller_fails_download_that_left_the_queue_without_files(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    tag = uuid.uuid4().hex[:6]
+    body, _, _ = await create_request(
+        test_client, regular_user, fake_lidarr, f"Gone {tag}", f"K {tag}"
+    )
+    await set_state(body["id"], status="downloading", download_id=f"g{tag}")
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    req = await get_request(body["id"])
+    assert req.status == "downloading"  # grace period: the webhook may follow
+    await set_state(
+        body["id"], detail={**req.detail, "gone_since": ago(minutes=11).isoformat()}
+    )
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    req = await get_request(body["id"])
+    assert (req.status, req.reason) == ("failed", "download_failed")
+
+
+async def test_poller_finishes_an_interrupted_import(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg, music_dir
+):
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Halt {tag}", f"Album {tag}"
+    body, album_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, title, artist
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    for n in (1, 2):
+        make_audio(
+            music_dir / artist / f"0{n}.mp3",
+            ".mp3",
+            f"h{n} {tag}",
+            artist,
+            title,
+            genre="Pop",
+            track=n,
+        )
+    paths = [f"/music/{artist}/0{n}.mp3" for n in (1, 2)]
+    fake_lidarr.files_by_album[lidarr_id] = paths
+    # first track got in before the restart
+    await set_state(
+        body["id"],
+        status="importing",
+        detail={"files": {paths[0]: "shared"}},
+        updated_at=ago(hours=1),
+    )
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    req = await get_request(body["id"])
+    assert req.status == "imported"
+    assert req.tracks_imported == 2  # the earlier track still counts
+    async with read_db() as db:
+        n = len(
+            (
+                await db.execute(
+                    select(Song).where(Song.properties["artistName"].astext == artist)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert n == 1  # only the unfinished track was imported this time
+
+
+async def test_import_error_fails_request_instead_of_hanging(
+    test_client, regular_user, fake_lidarr, lidarr_on, monkeypatch
+):
+    from songbirdapi.lidarr import importer
+
+    tag = uuid.uuid4().hex[:6]
+    body, album_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, f"Boom {tag}", f"L {tag}"
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+
+    def boom(*a, **kw):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(importer, "resolve_track_path", boom)
+    resp = await test_client.post(
+        LIDARR_WEBHOOK,
+        json=download_event(
+            lidarr_id, album_mbid, f"Boom {tag}", f"L {tag}", ["/music/x.mp3"]
+        ),
+        headers=HOOK,
+    )
+    assert resp.status_code == 202
+    req = await get_request(body["id"])
+    assert (req.status, req.reason) == ("failed", "import_failed")
+
+
+async def test_partial_imports_add_up(
+    test_client, regular_user, fake_lidarr, lidarr_on, music_dir
+):
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Parts {tag}", f"Album {tag}"
+    body, album_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, title, artist
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    paths = []
+    for n in (1, 2, 3):
+        make_audio(
+            music_dir / artist / f"0{n}.mp3",
+            ".mp3",
+            f"p{n} {tag}",
+            artist,
+            title,
+            genre="Pop",
+            track=n,
+        )
+        paths.append(f"/music/{artist}/0{n}.mp3")
+    for batch in (paths[:2], paths[2:], paths):  # last one repeats everything
+        resp = await test_client.post(
+            LIDARR_WEBHOOK,
+            json=download_event(lidarr_id, album_mbid, title, artist, batch),
+            headers=HOOK,
+        )
+        assert resp.status_code == 202
+    req = await get_request(body["id"])
+    assert (req.tracks_imported, req.tracks_existing) == (3, 0)
+    assert req.status == "imported"
+
+
+async def test_other_users_private_song_does_not_block_import(
+    test_client, regular_user, import_user, fake_lidarr, lidarr_on, music_dir
+):
+    tag = uuid.uuid4().hex[:6]
+    artist, title = f"Priv {tag}", f"Album {tag}"
+    async with read_db() as db:
+        await crud.insert_song(
+            db,
+            Song(
+                uuid=str(uuid.uuid4()),
+                url="",
+                file_path="/tmp/other.mp3",
+                properties={"trackName": f"mine {tag}", "artistName": artist},
+                owner_id=import_user.id,
+            ),
+        )
+    body, album_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, title, artist
+    )
+    lidarr_id = fake_lidarr.items[album_mbid]["id"]
+    make_audio(
+        music_dir / artist / "01.mp3", ".mp3", f"mine {tag}", artist, title, genre="Pop"
+    )
+    resp = await test_client.post(
+        LIDARR_WEBHOOK,
+        json=download_event(
+            lidarr_id, album_mbid, title, artist, [f"/music/{artist}/01.mp3"]
+        ),
+        headers=HOOK,
+    )
+    assert resp.status_code == 202
+    req = await get_request(body["id"])
+    assert (req.tracks_imported, req.tracks_existing) == (1, 0)
+
+
+async def test_failed_search_command_is_lidarr_error(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    tag = uuid.uuid4().hex[:6]
+    body, _, _ = await create_request(
+        test_client, regular_user, fake_lidarr, f"Err {tag}", f"M {tag}"
+    )
+    cmd_id = (await get_request(body["id"])).detail["command_id"]
+    fake_lidarr.command_state[cmd_id] = {
+        "id": cmd_id,
+        "status": "failed",
+        "message": "No indexers available",
+    }
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    req = await get_request(body["id"])
+    assert (req.status, req.reason) == ("failed", "lidarr_error")
+    assert "No indexers available" in req.detail["problem"]
+
+
+async def test_detail_hides_requester_from_other_users(
+    test_client, regular_user, import_user, fake_lidarr, lidarr_on
+):
+    tag = uuid.uuid4().hex[:6]
+    body, _, cookies = await create_request(
+        test_client, regular_user, fake_lidarr, f"Who {tag}", f"N {tag}"
+    )
+    url = lidarr_request_path(body["id"])
+    mine = (await test_client.get(url, cookies=cookies)).json()
+    assert mine["requested_by"] == regular_user.username
+    other = await login(test_client, import_user)
+    theirs = (await test_client.get(url, cookies=other)).json()
+    assert theirs["requested_by"] is None
+    assert all("by" not in e["data"] for e in theirs["events"])
+    assert regular_user.username not in str(theirs)
+
+
+async def test_search_is_throttled_per_user(
+    test_client, regular_user, fake_lidarr, lidarr_on, monkeypatch
+):
+    monkeypatch.setattr(lidarr_router, "SEARCH_LIMIT", 2)
+    lidarr_router._searches.clear()
+    cookies = await login(test_client, regular_user)
+    codes = [
+        (
+            await test_client.get(LIDARR_SEARCH, params={"q": f"q{n}"}, cookies=cookies)
+        ).status_code
+        for n in range(3)
+    ]
+    assert codes == [200, 200, 429]
+    lidarr_router._searches.clear()

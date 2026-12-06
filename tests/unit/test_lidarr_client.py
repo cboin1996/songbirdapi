@@ -335,3 +335,46 @@ async def test_grab_release_allows_a_slow_indexer():
     assert (method, url) == ("POST", "http://lidarr:8686/api/v1/release")
     assert kw["json"] == {"guid": "g", "indexerId": 5}
     assert kw["timeout"][1] >= 60
+
+
+def _tx_rpc(torrent):
+    return FakeResp(200, {"result": "success", "arguments": {"torrents": [torrent]}})
+
+
+EMPTY = {
+    "hashString": "dead",
+    "downloadedEver": 0,
+    "haveValid": 0,
+    "haveUnchecked": 0,
+    "percentDone": 0,
+}
+
+
+async def test_remove_empty_removes_a_torrent_that_never_got_a_byte_keeping_files():
+    session = FakeSession(_tx_rpc(EMPTY), FakeResp(200, {"result": "success"}))
+    client = TransmissionClient("http://tx:9091/transmission/rpc", session=session)
+    assert await client.remove_empty("DEAD") is True
+    _, _, remove = session.calls[1]
+    assert remove["json"] == {
+        "method": "torrent-remove",
+        "arguments": {"ids": ["dead"], "delete-local-data": False},
+    }
+
+
+@pytest.mark.parametrize(
+    "field", ["downloadedEver", "haveValid", "haveUnchecked", "percentDone"]
+)
+async def test_remove_empty_leaves_a_torrent_with_any_data(field):
+    session = FakeSession(_tx_rpc({**EMPTY, field: 1}))
+    client = TransmissionClient("http://tx:9091/transmission/rpc", session=session)
+    assert await client.remove_empty("dead") is False
+    assert [c[2]["json"]["method"] for c in session.calls] == ["torrent-get"]
+
+
+async def test_remove_empty_leaves_an_unknown_torrent():
+    session = FakeSession(
+        FakeResp(200, {"result": "success", "arguments": {"torrents": []}})
+    )
+    client = TransmissionClient("http://tx:9091/transmission/rpc", session=session)
+    assert await client.remove_empty("dead") is False
+    assert len(session.calls) == 1

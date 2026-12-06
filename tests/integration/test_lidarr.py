@@ -208,6 +208,14 @@ class FakeLidarr:
 class FakeTransmission:
     def __init__(self):
         self.torrents_by_hash = {}
+        self.removed = []
+
+    async def remove_empty(self, info_hash):
+        t = self.torrents_by_hash.get(info_hash.lower())
+        if t is None or t.get("downloadedEver"):
+            return False
+        self.removed.append(info_hash.lower())
+        return True
 
     async def torrents(self, hashes):
         return {
@@ -1827,6 +1835,40 @@ async def test_a_dropped_torrent_grabbed_again_does_not_drive_the_new_download(
     req = await get_request(body["id"])
     assert req.status == "downloading"
     assert req.detail["progress"] == 60
+
+
+async def test_retry_takes_an_empty_dead_torrent_out_of_the_client(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    # a magnet that never found a seeder has nothing on disk: leaving it in
+    # Transmission only clutters it. One with any data is left alone.
+    tag = uuid.uuid4().hex[:6]
+    body, lidarr_id, cookies = await stalled_request(
+        test_client, regular_user, fake_lidarr, tag
+    )
+    fake_lidarr.releases_by_album[lidarr_id] = [release("g1", 1)]
+    fake_tx.torrents_by_hash[f"dead{tag}"] = {"downloadedEver": 0}
+    resp = await test_client.post(
+        lidarr_request_retry_path(body["id"]), cookies=cookies
+    )
+    assert resp.status_code == 200, resp.text
+    assert fake_tx.removed == [f"dead{tag}"]
+
+
+async def test_retry_leaves_a_torrent_with_data_in_the_client(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    tag = uuid.uuid4().hex[:6]
+    body, lidarr_id, cookies = await stalled_request(
+        test_client, regular_user, fake_lidarr, tag
+    )
+    fake_lidarr.releases_by_album[lidarr_id] = [release("g1", 1)]
+    fake_tx.torrents_by_hash[f"dead{tag}"] = {"downloadedEver": 5_000}
+    resp = await test_client.post(
+        lidarr_request_retry_path(body["id"]), cookies=cookies
+    )
+    assert resp.status_code == 200, resp.text
+    assert fake_tx.removed == []
 
 
 async def test_a_failed_removal_takes_the_drop_back(

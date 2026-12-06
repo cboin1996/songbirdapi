@@ -59,7 +59,7 @@ Unhandled exceptions are caught by the `unhandled_exception_handler` registered 
 | `songbirdapi/artwork.py` | Safe art fetch (checked public addresses, size and time limits, own threads), Pillow resize to thumb (200px) and full (600px) JPEGs, art files and embedding |
 | `songbirdapi/staging.py` | Editor uploads waiting for a save: per-user cap, expiry, release |
 | `songbirdapi/dbclient.py` | Legacy DB helper used by older paths (kept for compat) |
-| `songbirdapi/lidarr/` | Lidarr album requests: `client.py` (Lidarr API), `transmission.py` (read-only torrent stats), `status.py` (pure status rules), `service.py` (request state changes), `importer.py` (copy + import finished albums), `poller.py` (status loop) |
+| `songbirdapi/lidarr/` | Lidarr album requests: `client.py` (Lidarr API), `transmission.py` (torrent stats; removes only a dropped torrent with no data, never files), `status.py` (pure status rules), `service.py` (request state changes), `importer.py` (copy + import finished albums), `poller.py` (status loop) |
 | `songbirdapi/routers/` | One file per feature; see [`API.md`](API.md) |
 | `migrations/` | Alembic env + versioned scripts |
 | `scripts/` | One-shot dev tooling (`seed_dev.py`, etc.) |

@@ -40,7 +40,7 @@ from ..lidarr.client import (
 )
 from ..lidarr.config import LidarrConfig
 from ..lidarr.poller import IMPORT_STUCK
-from ..lidarr.transmission import TransmissionClient
+from ..lidarr.transmission import TransmissionClient, TransmissionUnavailable
 from ..models import (
     Album,
     LidarrRequest,
@@ -507,12 +507,28 @@ async def _unclaim(db: AsyncSession, request_id: str, column: str, value) -> Non
 _DROPPABLE = {"downloading", "downloadFailed", "downloadFailedPending"}
 
 
+async def _remove_if_empty(tx: TransmissionClient | None, download_id: str) -> None:
+    """Take a dropped torrent with no data out of Transmission (files kept)."""
+    if tx is None:
+        return
+    try:
+        if await tx.remove_empty(download_id):
+            logger.info(
+                "lidarr: removed empty torrent %s from transmission", download_id
+            )
+    except TransmissionUnavailable as exc:
+        logger.info(
+            "lidarr: empty torrent %s left in transmission: %s", download_id, exc
+        )
+
+
 @router.post("/requests/{request_id}/retry")
 async def retry_request(
     background: BackgroundTasks,
     request_id: str = Path(..., max_length=64),
     cfg: LidarrConfig = Depends(get_lidarr_config),
     client: LidarrClient = Depends(get_lidarr_client),
+    tx: TransmissionClient | None = Depends(get_transmission),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -587,6 +603,7 @@ async def retry_request(
                         service.undrop(locked_req, download_id)
                     raise
                 dropping = True
+                await _remove_if_empty(tx, download_id)
         # After dropping a download, pick the next release ourselves: Lidarr's
         # blocklist can miss a torrent and grab the same dead one again.
         command = None if dropping else await client.album_search([album_id])

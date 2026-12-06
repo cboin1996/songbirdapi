@@ -98,7 +98,7 @@ Config is loaded from `<ENV>.env` at the repo root (selected by the `ENV` env va
 | `lidarr_import_user` | no | `""` (admin) | Owner of albums Lidarr imports with no Songbird request |
 | `lidarr_poll_seconds` | no | `30` | Status poll interval (min 5) |
 | `lidarr_stall_minutes` | no | `30` | No progress for this long counts as stalled |
-| `transmission_url` | no | `""` | Transmission RPC URL for peers, seeders, speed and torrent errors (read-only) |
+| `transmission_url` | no | `""` | Transmission RPC URL for peers, seeders, speed and torrent errors (read; and on retry it removes a dropped torrent that never downloaded a byte, never its files) |
 
 > Any new `SongbirdServerConfig` fields must be added to the production `docker.env` before deploying. The session and cookie settings above all have defaults, so production only needs them to change one.
 

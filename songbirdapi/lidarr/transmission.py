@@ -1,4 +1,5 @@
-"""Read-only Transmission RPC client: live torrent detail for requests.
+"""Transmission RPC client: live torrent detail for requests, and taking out
+a dropped torrent that never downloaded a byte (never its files).
 
 Only ``torrent-get`` is ever sent. Uses the legacy request format, which
 Transmission 2.x-4.x all accept (and which Lidarr itself uses).
@@ -25,6 +26,9 @@ FIELDS = [
     "sizeWhenDone",
     "activityDate",
     "trackerStats",
+    "downloadedEver",
+    "haveValid",
+    "haveUnchecked",
 ]
 _SESSION_HEADER = "X-Transmission-Session-Id"
 
@@ -81,3 +85,26 @@ class TransmissionClient:
             for t in args.get("torrents") or []
             if isinstance(t, dict) and t.get("hashString")
         }
+
+    async def remove_empty(self, info_hash: str) -> bool:
+        """Remove a torrent that has no data at all; True when removed.
+
+        Checked just before removing: any byte downloaded, verified or not,
+        keeps it. ``delete-local-data`` is always false, so even then no
+        file could be deleted.
+        """
+        h = info_hash.lower()
+        t = (await self.torrents([h])).get(h)
+        if t is None or any(
+            t.get(k)
+            for k in ("downloadedEver", "haveValid", "haveUnchecked", "percentDone")
+        ):
+            return False
+        await asyncio.to_thread(
+            self._post,
+            {
+                "method": "torrent-remove",
+                "arguments": {"ids": [h], "delete-local-data": False},
+            },
+        )
+        return True

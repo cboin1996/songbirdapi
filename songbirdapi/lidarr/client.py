@@ -1,0 +1,204 @@
+"""Small Lidarr API v1 client.
+
+``requests`` in a worker thread, like ``itunes_lookup``. Every call has a
+timeout; a busy or unreachable Lidarr (or its metadata server behind it)
+raises ``LidarrUnavailable`` so routes can answer 503 instead of 500.
+"""
+
+import asyncio
+import logging
+import time
+from collections import OrderedDict
+
+import requests
+
+logger = logging.getLogger(__name__)
+
+TIMEOUT = (3, 15)
+# GET /release runs a live search on every indexer.
+RELEASE_TIMEOUT = (3, 120)
+LOOKUP_TTL_S = 600
+LOOKUP_MAX = 128
+_BUSY = {429, 502, 503, 504}
+
+
+class LidarrError(Exception):
+    """Lidarr answered, but refused the call."""
+
+
+class LidarrUnavailable(LidarrError):
+    """Lidarr (or its metadata server) is down, slow or rate limiting."""
+
+
+def _norm(term: str) -> str:
+    return " ".join(term.lower().split())
+
+
+def build_add_album_body(
+    item: dict, *, quality_profile_id: int, metadata_profile_id: int, root_folder: str
+) -> dict:
+    """POST /album body that adds the artist if needed and monitors only this album.
+
+    ``monitor: "none"`` on its own unmonitors the requested album and the
+    artist too, so the album is named in ``albumsToMonitor``.
+    """
+    album_id = item["foreignAlbumId"]
+    artist = item.get("artist") or {}
+    return {
+        "foreignAlbumId": album_id,
+        "title": item.get("title"),
+        "monitored": True,
+        "anyReleaseOk": True,
+        "addOptions": {"searchForNewAlbum": False},
+        "artist": {
+            "foreignArtistId": artist.get("foreignArtistId"),
+            "artistName": artist.get("artistName"),
+            "qualityProfileId": quality_profile_id,
+            "metadataProfileId": metadata_profile_id,
+            "rootFolderPath": root_folder,
+            "monitored": True,
+            "monitorNewItems": "none",
+            "addOptions": {
+                "monitor": "none",
+                "albumsToMonitor": [album_id],
+                "searchForMissingAlbums": False,
+            },
+        },
+    }
+
+
+class LidarrClient:
+    def __init__(self, base_url: str, api_key: str, session=None):
+        self.base = base_url.rstrip("/") + "/api/v1"
+        self.api_key = api_key
+        self.session = session or requests.Session()
+        self._lookups: OrderedDict[str, tuple[float, list]] = OrderedDict()
+
+    def _call(self, method: str, path: str, *, params=None, json=None, timeout=TIMEOUT):
+        try:
+            resp = self.session.request(
+                method,
+                self.base + path,
+                params=params,
+                json=json,
+                headers={"X-Api-Key": self.api_key},
+                timeout=timeout,
+            )
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            raise LidarrUnavailable(f"lidarr unreachable: {exc}") from exc
+        except requests.RequestException as exc:
+            raise LidarrUnavailable(f"lidarr request failed: {exc}") from exc
+        if resp.status_code in _BUSY:
+            raise LidarrUnavailable(f"lidarr busy ({resp.status_code})")
+        if resp.status_code >= 400:
+            raise LidarrError(f"lidarr refused {method} {path} ({resp.status_code})")
+        if resp.status_code == 204:
+            return None
+        try:
+            return resp.json()
+        except ValueError:
+            return None
+
+    async def _request(self, method: str, path: str, **kw):
+        return await asyncio.to_thread(self._call, method, path, **kw)
+
+    # --- lookups ----------------------------------------------------------
+
+    async def lookup(self, term: str) -> list[dict]:
+        """Albums matching free text, from Lidarr's metadata server. Cached."""
+        key = _norm(term)
+        hit = self._lookups.get(key)
+        if hit and time.monotonic() - hit[0] < LOOKUP_TTL_S:
+            self._lookups.move_to_end(key)
+            return hit[1]
+        found = await self._request("GET", "/album/lookup", params={"term": term}) or []
+        self._lookups[key] = (time.monotonic(), found)
+        while len(self._lookups) > LOOKUP_MAX:
+            self._lookups.popitem(last=False)
+        return found
+
+    async def lookup_mbid(self, album_mbid: str) -> dict | None:
+        """One album by MusicBrainz release-group id; has ``id`` when in Lidarr."""
+        found = await self._request(
+            "GET", "/album/lookup", params={"term": f"lidarr:{album_mbid}"}
+        )
+        for item in found or []:
+            if item.get("foreignAlbumId") == album_mbid:
+                return item
+        return None
+
+    # --- changes ----------------------------------------------------------
+
+    async def add_album(
+        self,
+        item: dict,
+        *,
+        quality_profile_id: int,
+        metadata_profile_id: int,
+        root_folder: str,
+    ) -> dict:
+        body = build_add_album_body(
+            item,
+            quality_profile_id=quality_profile_id,
+            metadata_profile_id=metadata_profile_id,
+            root_folder=root_folder,
+        )
+        return await self._request("POST", "/album", json=body)
+
+    async def monitor(self, album_ids: list[int]) -> None:
+        await self._request(
+            "PUT", "/album/monitor", json={"albumIds": album_ids, "monitored": True}
+        )
+
+    async def album_search(self, album_ids: list[int]) -> dict:
+        return await self._request(
+            "POST", "/command", json={"name": "AlbumSearch", "albumIds": album_ids}
+        )
+
+    async def remove_queue(self, queue_id: int) -> None:
+        """Drop a stuck download and blocklist that release so a retry picks another."""
+        await self._request(
+            "DELETE",
+            f"/queue/{queue_id}",
+            params={
+                "blocklist": "true",
+                "removeFromClient": "true",
+                "skipRedownload": "true",
+            },
+        )
+
+    # --- status -----------------------------------------------------------
+
+    async def command(self, command_id: int) -> dict:
+        return await self._request("GET", f"/command/{command_id}")
+
+    async def queue(self, album_ids: list[int]) -> list[dict]:
+        if not album_ids:
+            return []
+        found = await self._request(
+            "GET",
+            "/queue/details",
+            params={"albumIds": album_ids, "includeAlbum": "false"},
+        )
+        return found or []
+
+    async def history(self, album_id: int, event_type: int | None = None) -> list[dict]:
+        params = {
+            "albumId": album_id,
+            "pageSize": 50,
+            "sortKey": "date",
+            "sortDirection": "descending",
+        }
+        if event_type is not None:
+            params["eventType"] = event_type
+        found = await self._request("GET", "/history", params=params)
+        if isinstance(found, dict):
+            return found.get("records") or []
+        return found or []
+
+    async def releases(self, album_id: int) -> list[dict]:
+        """Live search of every indexer for this album, with rejection reasons."""
+        found = await self._request(
+            "GET", "/release", params={"albumId": album_id}, timeout=RELEASE_TIMEOUT
+        )
+        return found or []

@@ -46,6 +46,126 @@ class ImportJobsPage(BaseModel):
     status_counts: dict[str, int] = {}
 
 
+async def import_file(
+    db: AsyncSession,
+    job_id: str,
+    dest_path: str,
+    ext: str,
+    user_id: str,
+    as_original: bool = False,
+    original_filename: str = "",
+    fill=None,
+) -> Song | None:
+    """Import one audio file already at ``dest_path`` (downloads_dir/{uuid}{ext}).
+
+    Settles the import job (done, duplicate or failed) and returns the new
+    song, or None. ``dest_path`` is removed when the file isn't kept, so it
+    must be a file this import owns. ``fill(props) -> props`` may add missing
+    tags before the publish check (the Lidarr importer fills from iTunes).
+    """
+    try:
+        props = None
+        artwork_bytes = None
+        try:
+            if ext == ".mp3":
+                model, artwork_bytes = itunes.mp3_tag_reader(dest_path)
+            else:
+                model, artwork_bytes = itunes.m4a_tag_reader(dest_path)
+            if model:
+                props = model.model_dump()
+        except Exception:
+            pass
+
+        # fall back to filename stem when ID3 title tag is absent
+        if props is None:
+            props = {}
+        track_name = props.get("trackName") or ""
+        if not track_name.strip():
+            stem = Path(original_filename).stem.strip()
+            if not stem:
+                await crud.update_import_job(
+                    db,
+                    job_id,
+                    EditJobStatus.failed,
+                    error="missing track title",
+                )
+                return None
+            props["trackName"] = stem
+            track_name = stem
+        artist_name = props.get("artistName") or ""
+
+        # duplicate detection
+        if track_name and artist_name:
+            existing = await crud.find_song_by_track_artist(db, track_name, artist_name)
+            if existing:
+                if os.path.exists(dest_path):
+                    os.remove(dest_path)
+                await crud.update_import_job(
+                    db,
+                    job_id,
+                    EditJobStatus.duplicate,
+                    song_id=existing.uuid,
+                    duplicate_of=existing.uuid,
+                )
+                return None
+
+        if fill is not None:
+            props = fill(props)
+
+        song_uuid = os.path.splitext(os.path.basename(dest_path))[0]
+        _REQUIRED_NO_ART = [
+            "trackName",
+            "artistName",
+            "collectionName",
+            "primaryGenreName",
+        ]
+        eligible = (
+            bool(props)
+            and all(bool((props or {}).get(f)) for f in _REQUIRED_NO_ART)
+            and (bool((props or {}).get("artworkUrl100")) or bool(artwork_bytes))
+        )
+
+        if as_original and eligible:
+            owner_id, source = None, None
+        elif as_original and not eligible:
+            owner_id, source = user_id, None
+        elif eligible:
+            owner_id, source = None, "community"
+        else:
+            owner_id, source = user_id, None
+
+        song = Song(
+            uuid=song_uuid,
+            url="",
+            file_path=dest_path,
+            properties=props,
+            owner_id=owner_id,
+            source=source,
+        )
+        db.add(song)
+        await albums.assign_album(db, song)
+        await db.commit()
+        await crud.add_to_library(db, user_id, song_uuid)
+        if artwork_bytes:
+            from ..artwork import store_artwork_from_bytes
+
+            try:
+                thumb, full = await store_artwork_from_bytes(
+                    song_uuid, artwork_bytes, _config.artwork_dir
+                )
+                if thumb or full:
+                    await crud.update_song_artwork(db, song_uuid, thumb, full)
+            except Exception:
+                pass
+        await crud.update_import_job(db, job_id, EditJobStatus.done, song_id=song_uuid)
+        return song
+    except Exception as exc:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        await crud.update_import_job(db, job_id, EditJobStatus.failed, error=str(exc))
+        return None
+
+
 async def _run_import(
     job_id: str,
     dest_path: str,
@@ -57,110 +177,9 @@ async def _run_import(
     async with _import_semaphore:
         async with database.session_scope() as db:
             await crud.update_import_job(db, job_id, EditJobStatus.processing)
-            try:
-                props = None
-                artwork_bytes = None
-                try:
-                    if ext == ".mp3":
-                        model, artwork_bytes = itunes.mp3_tag_reader(dest_path)
-                    else:
-                        model, artwork_bytes = itunes.m4a_tag_reader(dest_path)
-                    if model:
-                        props = model.model_dump()
-                except Exception:
-                    pass
-
-                # fall back to filename stem when ID3 title tag is absent
-                if props is None:
-                    props = {}
-                track_name = props.get("trackName") or ""
-                if not track_name.strip():
-                    stem = Path(original_filename).stem.strip()
-                    if not stem:
-                        await crud.update_import_job(
-                            db,
-                            job_id,
-                            EditJobStatus.failed,
-                            error="missing track title",
-                        )
-                        return
-                    props["trackName"] = stem
-                    track_name = stem
-                artist_name = props.get("artistName") or ""
-
-                # duplicate detection
-                if track_name and artist_name:
-                    existing = await crud.find_song_by_track_artist(
-                        db, track_name, artist_name
-                    )
-                    if existing:
-                        if os.path.exists(dest_path):
-                            os.remove(dest_path)
-                        await crud.update_import_job(
-                            db,
-                            job_id,
-                            EditJobStatus.duplicate,
-                            song_id=existing.uuid,
-                            duplicate_of=existing.uuid,
-                        )
-                        return
-
-                song_uuid = os.path.splitext(os.path.basename(dest_path))[0]
-                _REQUIRED_NO_ART = [
-                    "trackName",
-                    "artistName",
-                    "collectionName",
-                    "primaryGenreName",
-                ]
-                eligible = (
-                    bool(props)
-                    and all(bool((props or {}).get(f)) for f in _REQUIRED_NO_ART)
-                    and (
-                        bool((props or {}).get("artworkUrl100")) or bool(artwork_bytes)
-                    )
-                )
-
-                if as_original and eligible:
-                    owner_id, source = None, None
-                elif as_original and not eligible:
-                    owner_id, source = user_id, None
-                elif eligible:
-                    owner_id, source = None, "community"
-                else:
-                    owner_id, source = user_id, None
-
-                song = Song(
-                    uuid=song_uuid,
-                    url="",
-                    file_path=dest_path,
-                    properties=props,
-                    owner_id=owner_id,
-                    source=source,
-                )
-                db.add(song)
-                await albums.assign_album(db, song)
-                await db.commit()
-                await crud.add_to_library(db, user_id, song_uuid)
-                if artwork_bytes:
-                    from ..artwork import store_artwork_from_bytes
-
-                    try:
-                        thumb, full = await store_artwork_from_bytes(
-                            song_uuid, artwork_bytes, _config.artwork_dir
-                        )
-                        if thumb or full:
-                            await crud.update_song_artwork(db, song_uuid, thumb, full)
-                    except Exception:
-                        pass
-                await crud.update_import_job(
-                    db, job_id, EditJobStatus.done, song_id=song_uuid
-                )
-            except Exception as exc:
-                if os.path.exists(dest_path):
-                    os.remove(dest_path)
-                await crud.update_import_job(
-                    db, job_id, EditJobStatus.failed, error=str(exc)
-                )
+            await import_file(
+                db, job_id, dest_path, ext, user_id, as_original, original_filename
+            )
 
 
 @router.get("")

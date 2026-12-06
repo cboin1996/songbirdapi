@@ -81,6 +81,7 @@ class FakeLidarr:
         self.history_records = []
         self.command_state = {}
         self.calls = []
+        self.unmonitored_artists = set()  # artist ids Lidarr reports unmonitored
         # the database is shared across tests and runs: unique ids per fake
         self._next_album = random.randint(10**6, 10**9)
         self._next_cmd = 500
@@ -110,6 +111,7 @@ class FakeLidarr:
 
     async def monitor_artist(self, artist_id):
         self._call("monitor_artist", artist_id)
+        self.unmonitored_artists.discard(artist_id)
 
     async def monitor(self, album_ids):
         self._call("monitor", album_ids)
@@ -136,8 +138,21 @@ class FakeLidarr:
         self._call("album", album_id)
         files = self.files_by_album.get(album_id, [])
         tracks = self.tracks_by_album.get(album_id, len(files))
+        artist_id = next(
+            (
+                i.get("artistId")
+                for i in self.items.values()
+                if i.get("id") == album_id and i.get("artistId")
+            ),
+            0,
+        )
         return {
             "id": album_id,
+            "artistId": artist_id,
+            "artist": {
+                "id": artist_id,
+                "monitored": artist_id not in self.unmonitored_artists,
+            },
             "statistics": {"trackFileCount": len(files), "trackCount": tracks},
         }
 
@@ -998,6 +1013,48 @@ async def test_retry_searches_again_and_is_rate_limited(
 
 
 # --- poller ---------------------------------------------------------------
+
+
+async def test_poller_monitors_the_added_artist_again_after_lidarr_unmonitors_it(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    # Lidarr's refresh after adding an artist with monitor "none" can undo
+    # our monitor call; an unmonitored artist is skipped by RSS sync.
+    tag = uuid.uuid4().hex[:6]
+    body, album_mbid, _ = await create_request(
+        test_client, regular_user, fake_lidarr, f"M {tag}", f"N {tag}"
+    )
+    artist_id = fake_lidarr.items[album_mbid]["artistId"]
+    fake_lidarr.unmonitored_artists.add(artist_id)
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    assert fake_lidarr.calls.count(("monitor_artist", (artist_id,))) == 2
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    assert fake_lidarr.calls.count(("monitor_artist", (artist_id,))) == 2
+    resp = await test_client.get(
+        lidarr_request_path(body["id"]),
+        cookies=(await login(test_client, regular_user)),
+    )
+    assert "artist_added" not in resp.json()["detail"]
+
+
+async def test_poller_leaves_an_artist_it_did_not_add_alone(
+    test_client, regular_user, fake_lidarr, fake_tx, lidarr_on, cfg
+):
+    # the artist was already in Lidarr, unmonitored by its owner: not ours to change
+    tag = uuid.uuid4().hex[:6]
+    album_mbid = mbid()
+    lidarr_id = random.randint(10**6, 10**9)
+    item = lookup_item(album_mbid, f"O {tag}", f"P {tag}", in_lidarr_id=lidarr_id)
+    item["artistId"] = lidarr_id + 1
+    fake_lidarr.items[album_mbid] = item
+    fake_lidarr.unmonitored_artists.add(lidarr_id + 1)
+    cookies = await login(test_client, regular_user)
+    resp = await test_client.post(
+        LIDARR_REQUESTS, json={"foreign_album_id": album_mbid}, cookies=cookies
+    )
+    assert resp.status_code == 201, resp.text
+    await poller.tick(cfg, fake_lidarr, fake_tx)
+    assert ("monitor_artist", (lidarr_id + 1,)) not in fake_lidarr.calls
 
 
 async def test_poller_explains_nothing_grabbed(

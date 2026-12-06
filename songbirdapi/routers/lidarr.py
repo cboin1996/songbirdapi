@@ -286,6 +286,7 @@ async def create_request(
         return await _out(db, existing, viewer=current_user)
     await db.commit()  # no transaction held across Lidarr calls
     has_files = complete = False
+    detail: dict = {}
     try:
         item = await client.lookup_mbid(mbid)
         if item is None:
@@ -312,6 +313,9 @@ async def create_request(
                 )
             if (added or {}).get("artistId"):
                 await client.monitor_artist(added["artistId"])
+                # Lidarr's refresh of a new artist can unmonitor it again; the
+                # poller re-checks while the request is open.
+                detail["artist_added"] = added["artistId"]
     except LidarrUnavailable as exc:
         raise _unavailable(exc)
     except LidarrError as exc:
@@ -330,7 +334,7 @@ async def create_request(
         cover_url=_cover(item),
         tracks_total=_track_count(item) or 0,
         status="importing" if complete else "searching",
-        detail={},
+        detail=detail,
     )
     db.add(req)
     try:

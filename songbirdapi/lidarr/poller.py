@@ -92,6 +92,9 @@ async def tick(
         return
     try:
         for r in reqs:
+            if r.detail.get("artist_added"):
+                await _guarded(_keep_artist_monitored(client, r), f"request {r.id}")
+        for r in reqs:
             if r.status == "searching":
                 await _guarded(_search_one(client, r), f"request {r.id}")
         downloading = [r for r in reqs if r.status == "downloading"]
@@ -102,6 +105,21 @@ async def tick(
                 await _guarded(_importing_one(cfg, client, r), f"request {r.id}")
     except LidarrUnavailable as exc:
         logger.info("lidarr poll skipped: %s", exc)
+
+
+async def _keep_artist_monitored(client: LidarrClient, r: Open) -> None:
+    """Monitor the artist this request added, if Lidarr unmonitored it.
+
+    Adding an artist with monitor "none" runs a refresh that can undo the
+    monitor call made right after; RSS sync skips unmonitored artists. Only
+    an artist the request added is touched, never one already in Lidarr.
+    """
+    artist_id = r.detail["artist_added"]
+    album = await client.album(r.album)
+    artist = album.get("artist") or {}
+    if album.get("artistId") == artist_id and artist.get("monitored") is False:
+        logger.info("lidarr: artist %s was unmonitored again; monitoring", artist_id)
+        await client.monitor_artist(artist_id)
 
 
 async def _search_one(client: LidarrClient, r: Open) -> None:

@@ -30,6 +30,7 @@ INTERNAL = (
     "dropped",
     "gone_since",
     "check_errors",
+    "artist_added",
 )
 
 
@@ -158,7 +159,7 @@ def searched(db: AsyncSession, req: LidarrRequest, command: dict | None) -> None
     keep = {
         k: v
         for k, v in (req.detail or {}).items()
-        if k in ("release", "dropped", "files")
+        if k in ("release", "dropped", "files", "artist_added")
     }
     req.detail = {
         **keep,

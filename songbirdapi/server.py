@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import logging
 import traceback
 import uuid
@@ -29,6 +31,7 @@ from .routers import (
 )
 from .routers import version as version_router
 from .routers import albums as albums_router
+from .routers import lidarr as lidarr_router
 from .version import version
 
 uvicorn_logger = logging.getLogger("uvicorn.error")
@@ -71,6 +74,20 @@ async def _sweep_staged_artwork():
         uvicorn_logger.exception("staging: startup sweep failed")
 
 
+def _start_lidarr_poller():
+    """Status poller for Lidarr requests; only when lidarr_url is set."""
+    from .lidarr import poller
+    from .routers import lidarr as lidarr_router
+
+    cfg = lidarr_router._cfg
+    if cfg is None:
+        return None
+    client = lidarr_router.get_lidarr_client(cfg)
+    tx = lidarr_router.get_transmission(cfg)
+    uvicorn_logger.info("lidarr: polling %s every %ss", cfg.url, cfg.poll_seconds)
+    return asyncio.create_task(poller.run(cfg, client, tx))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     database.init_engine(_settings.postgres_dsn)
@@ -80,7 +97,12 @@ async def lifespan(app: FastAPI):
     )
     await _prune_sessions_at_startup()
     await _sweep_staged_artwork()
+    lidarr_task = _start_lidarr_poller()
     yield
+    if lidarr_task is not None:
+        lidarr_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await lidarr_task
     await albums.file_writes_done()
     await database.dispose_engine()
 
@@ -112,6 +134,7 @@ app.include_router(imports.router, prefix=_V1)
 app.include_router(playlists.router, prefix=_V1)
 app.include_router(settings.router, prefix=_V1)
 app.include_router(version_router.router, prefix=_V1)
+app.include_router(lidarr_router.router, prefix=_V1)
 
 
 @app.exception_handler(Exception)

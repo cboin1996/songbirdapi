@@ -87,6 +87,18 @@ Config is loaded from `<ENV>.env` at the repo root (selected by the `ENV` env va
 | `downloads_dir` | no | `<root>/data/downloads` | Where audio files land |
 | `artwork_dir` | no | `<root>/data/artwork` | Where cached artwork lives |
 | `staging_dir` | no | `<root>/data/staging` | Editor uploads no save has used yet |
+| `lidarr_url` | no | `""` | Lidarr base URL; album requests are off (routes 404, no poller) while blank |
+| `lidarr_api_key` | no | `""` | Lidarr API key |
+| `lidarr_webhook_secret` | no | `""` | Shared secret Lidarr sends as `X-Songbird-Token`; blank refuses every webhook |
+| `lidarr_root_folder` | no | `/music/` | Lidarr root folder for added artists |
+| `lidarr_quality_profile_id` | no | `1` | Lidarr quality profile for added artists (MP3/AAC only: Songbird imports `.mp3`/`.m4a`) |
+| `lidarr_metadata_profile_id` | no | `2` | Lidarr metadata profile; the stock "None" profile keeps an artist's other albums out |
+| `lidarr_music_dir` | no | `/music` | Lidarr's music folder as mounted (read-only) in this container |
+| `lidarr_path_prefix` | no | `/music` | The same folder as Lidarr reports it |
+| `lidarr_import_user` | no | `""` (admin) | Owner of albums Lidarr imports with no Songbird request |
+| `lidarr_poll_seconds` | no | `30` | Status poll interval (min 5) |
+| `lidarr_stall_minutes` | no | `30` | No progress for this long counts as stalled |
+| `transmission_url` | no | `""` | Transmission RPC URL for peers, seeders, speed and torrent errors (read; and on retry it removes a dropped torrent that never downloaded a byte, never its files) |
 
 > Any new `SongbirdServerConfig` fields must be added to the production `docker.env` before deploying. The session and cookie settings above all have defaults, so production only needs them to change one.
 

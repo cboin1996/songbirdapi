@@ -59,6 +59,7 @@ Unhandled exceptions are caught by the `unhandled_exception_handler` registered 
 | `songbirdapi/artwork.py` | Safe art fetch (checked public addresses, size and time limits, own threads), Pillow resize to thumb (200px) and full (600px) JPEGs, art files and embedding |
 | `songbirdapi/staging.py` | Editor uploads waiting for a save: per-user cap, expiry, release |
 | `songbirdapi/dbclient.py` | Legacy DB helper used by older paths (kept for compat) |
+| `songbirdapi/lidarr/` | Lidarr album requests: `client.py` (Lidarr API), `transmission.py` (torrent stats; removes only a dropped torrent with no data, never files), `status.py` (pure status rules), `service.py` (request state changes), `importer.py` (copy + import finished albums), `poller.py` (status loop) |
 | `songbirdapi/routers/` | One file per feature; see [`API.md`](API.md) |
 | `migrations/` | Alembic env + versioned scripts |
 | `scripts/` | One-shot dev tooling (`seed_dev.py`, etc.) |
@@ -82,6 +83,7 @@ Unhandled exceptions are caught by the `unhandled_exception_handler` registered 
 | `player.py` | `/player` | Per-user persisted queue, shuffle/repeat, current uuid |
 | `albums.py` | `/albums` | Album search, catalog lists, missing tracks (iTunes), add to library |
 | `share.py` | `/share` | Time-limited unauthenticated share links: a song, an album or a playlist; collection zip |
+| `lidarr.py` | `/lidarr` | Album requests through Lidarr: search, request, status, retry/check, webhook (404 unless configured) |
 | `version.py` | (none) | `GET /version` |
 
 ## Background tasks
@@ -91,6 +93,11 @@ Unhandled exceptions are caught by the `unhandled_exception_handler` registered 
 - **Imports** (`routers/imports.py`): `_import_semaphore = asyncio.Semaphore(5)` caps concurrent file processing. The HTTP `POST /import` returns `202 Accepted` with the new job IDs immediately; processing happens after the response is flushed.
 - **Edits** (`routers/edit.py`): `POST /edit/songs/{id}` enqueues an `EditJob` (`pending → processing → done | failed | duplicate`) and runs `editor.apply_edits` in the background. Clients poll `GET /edit/jobs/{job_id}`.
 - **Artwork fetch**: triggered by `PUT /properties` after an iTunes lookup — pulls 600×600 from `**.mzstatic.com` and resizes via Pillow.
+
+- **Lidarr poller** (`lidarr/poller.py`): started in the lifespan only when `LIDARR_URL` is set, every `LIDARR_POLL_SECONDS`. It reads the open requests, closes its session, then talks to Lidarr (grab history and the search command for searching requests, one queue read and one Transmission `torrent-get` for downloads) and applies each result under `SELECT ... FOR UPDATE` with a status guard, so a slow Lidarr never holds a transaction and a request the webhook moved on is left alone. When a search ends with nothing grabbed it runs one release check (marked done before the slow call, so it is never repeated). A download that leaves the queue with files in Lidarr but no webhook, and an import interrupted for 30 minutes, are imported from Lidarr's track files. It never starts a search. A Lidarr error on one request skips that request; Lidarr down skips the tick.
+- **Lidarr import** (`lidarr/importer.py`): the `Download` webhook (or the poller, or a retry) runs it. Each track is resolved inside `LIDARR_MUSIC_DIR` (symlinks and `..` refused), skipped if a song with the same title and artist is shared or the importer's own, otherwise **copied** to `data/downloads/{uuid}` and run through `routers/imports.import_file` as an original; blank genre, date, art, collection id and track count are filled from iTunes only when exactly one iTunes album matches. Lidarr's files are never moved, changed or deleted, and existing songs are never touched. Each Lidarr path's outcome is kept in `detail.files`, so a repeated or partial import only works on unsettled paths and the counts cover the whole album; a lock per request serialises concurrent imports, and an error fails the request instead of leaving it importing.
+- **Albums already in Lidarr**: all tracks on disk, they are imported and nothing is searched; only some, those are imported at once (the request stays `searching`) and Lidarr searches for the rest, possibly upgrading the tracks it had in its own library. Songbird's copies are never touched.
+- **Lidarr calls** run on their own 4-thread pool, so a slow Lidarr can't starve the default pool used for password hashing. Identical searches in flight share one call.
 
 The collection zip cap (`share_zip`, 3 at once) and the iTunes lookup cache also live in process memory. The semaphore lives in process memory; multiple workers (e.g. multiple uvicorn replicas) each get their own. Today the API runs as a single uvicorn process.
 
@@ -167,6 +174,8 @@ All tables live in the `public` schema and are managed by Alembic. The schema is
 | `playlists` | `id` PK, `user_id` FK, `name`, `icon` | `created_at`, `updated_at` |
 | `playlist_songs` | (`playlist_id`, `song_uuid`) PK | `position` integer for ordering |
 | `error_logs` | `id` PK | inserted by the global exception handler |
+| `lidarr_requests` | `id` PK, `user_id` FK (set null; null = added in Lidarr), `foreign_album_id` U, `lidarr_album_id`, `status`, `reason`, `detail` JSONB, `download_id`, `album_id` FK, track counts | one row per album; `status` checked against the five states |
+| `lidarr_request_events` | `id` PK, `request_id` FK (cascade), `at`, `kind`, `message`, `data` JSONB | request timeline |
 
 ### Eligibility (publish bar)
 

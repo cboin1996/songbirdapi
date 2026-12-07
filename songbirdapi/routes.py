@@ -229,3 +229,23 @@ def share_library_path(token: str) -> str:
 def share_save_playlist_path(token: str) -> str:
     """Signed in: copy a playlist link into a playlist of your own."""
     return f"{V1}/share/{token}/playlist"
+
+
+# Lidarr album requests (mounted only when lidarr_url is set)
+LIDARR = f"{V1}/lidarr"
+LIDARR_ENABLED = f"{LIDARR}/enabled"
+LIDARR_SEARCH = f"{LIDARR}/search"
+LIDARR_REQUESTS = f"{LIDARR}/requests"
+LIDARR_WEBHOOK = f"{LIDARR}/webhook"
+
+
+def lidarr_request_path(request_id: str) -> str:
+    return f"{LIDARR_REQUESTS}/{request_id}"
+
+
+def lidarr_request_retry_path(request_id: str) -> str:
+    return f"{LIDARR_REQUESTS}/{request_id}/retry"
+
+
+def lidarr_request_check_path(request_id: str) -> str:
+    return f"{LIDARR_REQUESTS}/{request_id}/check"

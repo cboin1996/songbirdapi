@@ -119,6 +119,20 @@ ADMIN_PASSWORD=<password>
 # SESSION_MAX_PER_USER=10
 # REFRESH_REPLAY_WINDOW_SECONDS=60
 # REFRESH_REUSE_DETECTION=true
+
+# Optional Lidarr album requests (off while LIDARR_URL is empty; defaults shown)
+# LIDARR_URL=http://lidarr:8686
+# LIDARR_API_KEY=<lidarr settings > general>
+# LIDARR_WEBHOOK_SECRET=<long-random-string>
+# LIDARR_ROOT_FOLDER=/music/
+# LIDARR_QUALITY_PROFILE_ID=1
+# LIDARR_METADATA_PROFILE_ID=2
+# LIDARR_MUSIC_DIR=/music
+# LIDARR_PATH_PREFIX=/music
+# LIDARR_IMPORT_USER=<username; defaults to ADMIN_USERNAME>
+# LIDARR_POLL_SECONDS=30
+# LIDARR_STALL_MINUTES=30
+# TRANSMISSION_URL=http://transmission:9091/transmission/rpc
 ```
 
 > Any new field added to `SongbirdServerConfig` in `settings.py` must be added here before redeploying, otherwise the container will crash on boot.
@@ -198,6 +212,19 @@ The release adds `songs.artwork_updated_at` and `songs.tagged_at`. Both are addi
 - **Roll back both together:** the web (to v0.7.x) with or before the API.
 - After an API rollback nothing sweeps `data/staging/`; the folder can be deleted.
 - The staging folder is created on the first upload, inside the existing `data` volume.
+
+## Lidarr album requests (v0.4.0): setup, deploy, rollback
+
+Optional. With `LIDARR_URL` empty the routes answer 404 and nothing polls.
+
+1. **Mount Lidarr's music folder read-only** into the API container, e.g. `/srv/music:/music:ro`. Set `LIDARR_MUSIC_DIR` to the mount and `LIDARR_PATH_PREFIX` to the path Lidarr reports for the same folder (both `/music` when the mounts match). Songbird only reads it: tracks are copied into `data/downloads`.
+2. **Lidarr** (Settings): pick the quality profile (`LIDARR_QUALITY_PROFILE_ID`; MP3/AAC only, since Songbird imports `.mp3` and `.m4a`), the metadata profile (`LIDARR_METADATA_PROFILE_ID`; use the built-in "None" profile so an added artist's other albums stay out; check its id with `GET /api/v1/metadataprofile`, 2 on a stock install) and the root folder.
+3. **Webhook** (Lidarr > Settings > Connect > Webhook): URL `http://<songbird>:8000/v1/lidarr/webhook`, method POST, events On Grab, On Release Import, On Download Failure, On Import Failure; under Headers add `X-Songbird-Token` = `LIDARR_WEBHOOK_SECRET`. Lidarr's Test answers 204.
+4. **Optional `TRANSMISSION_URL`** for peers, seeders, speed and stall detail. Only `torrent-get` is sent.
+5. Albums Lidarr imports with no Songbird request are imported too, owned by `LIDARR_IMPORT_USER` (default the admin).
+
+- **Migration** `e7a1c3d5f902` adds two new tables. An older image runs on the migrated database, so rolling back needs no downgrade; `alembic downgrade b4e2a7c9d311` drops only those tables.
+- Rolling back leaves imported songs in place; they are ordinary songs.
 
 ## Sessions: deploy, rollback, risks
 
